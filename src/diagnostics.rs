@@ -119,10 +119,23 @@ pub fn check_input_access() -> InputAccess {
     }
 }
 
+/// Un monitor con su geometría en el escritorio virtual (Wayland multipantalla).
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Monitor {
+    pub nombre: String,
+    pub x: f64,
+    pub y: f64,
+    pub ancho: f64,
+    pub alto: f64,
+}
+
 /// Layout de monitores: descripción de cada salida y área unión.
 #[cfg(target_os = "linux")]
 pub struct MonitorLayout {
     pub monitors: Vec<String>,
+    /// Mismas salidas con geometría, ordenadas de izquierda a derecha.
+    pub geometrias: Vec<Monitor>,
     /// (min_x, min_y, max_x, max_y) del área unión de todas las salidas.
     pub bounds: Option<(f64, f64, f64, f64)>,
 }
@@ -145,6 +158,7 @@ pub fn detect_monitor_layout() -> MonitorLayout {
     }
     MonitorLayout {
         monitors: Vec::new(),
+        geometrias: Vec::new(),
         bounds: None,
     }
 }
@@ -187,6 +201,7 @@ type Rect = (f64, f64, f64, f64);
 fn parse_kscreen(output: &str) -> Option<MonitorLayout> {
     let clean = strip_ansi(output);
     let mut monitors = Vec::new();
+    let mut geometrias: Vec<Monitor> = Vec::new();
     let mut rects: Vec<Rect> = Vec::new();
     let mut current_name: Option<String> = None;
     let mut current_enabled = false;
@@ -209,6 +224,13 @@ fn parse_kscreen(output: &str) -> Option<MonitorLayout> {
             let (x, y, width, height) = rect;
             if let Some(name) = &current_name {
                 monitors.push(format!("{name}: {width}x{height} en ({x}, {y})"));
+                geometrias.push(Monitor {
+                    nombre: name.clone(),
+                    x,
+                    y,
+                    ancho: width,
+                    alto: height,
+                });
             }
             rects.push(rect);
         }
@@ -219,8 +241,17 @@ fn parse_kscreen(output: &str) -> Option<MonitorLayout> {
     }
     Some(MonitorLayout {
         monitors,
+        geometrias: ordenar_geometrias(geometrias),
         bounds: Some(union_bounds(&rects)),
     })
+}
+
+/// De izquierda a derecha (y de arriba abajo a igual x): el orden fijo en el
+/// que se asignan los diálogos del portal y se compone el vídeo.
+#[cfg(target_os = "linux")]
+fn ordenar_geometrias(mut monitores: Vec<Monitor>) -> Vec<Monitor> {
+    monitores.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    monitores
 }
 
 /// «2560,0 2560x1440» → (2560.0, 0.0, 2560.0, 1440.0).
@@ -243,6 +274,7 @@ fn parse_kscreen_geometry(rest: &str) -> Option<Rect> {
 #[cfg(target_os = "linux")]
 fn parse_xrandr(output: &str) -> Option<MonitorLayout> {
     let mut monitors = Vec::new();
+    let mut geometrias: Vec<Monitor> = Vec::new();
     let mut rects: Vec<Rect> = Vec::new();
 
     for line in output.lines() {
@@ -256,6 +288,13 @@ fn parse_xrandr(output: &str) -> Option<MonitorLayout> {
                     "{}: {width}x{height} en ({x}, {y})",
                     name.trim()
                 ));
+                geometrias.push(Monitor {
+                    nombre: name.trim().to_owned(),
+                    x,
+                    y,
+                    ancho: width,
+                    alto: height,
+                });
                 rects.push(rect);
                 break;
             }
@@ -267,6 +306,7 @@ fn parse_xrandr(output: &str) -> Option<MonitorLayout> {
     }
     Some(MonitorLayout {
         monitors,
+        geometrias: ordenar_geometrias(geometrias),
         bounds: Some(union_bounds(&rects)),
     })
 }

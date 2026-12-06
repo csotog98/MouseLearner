@@ -36,9 +36,28 @@ struct ActiveDrag {
     started_at: Instant,
 }
 
+/// Cero del reloj de la sesión: instante monotónico (duraciones) y su
+/// equivalente en Unix ms (JSON y sincronía del vídeo).
+struct Inicio {
+    instante: Instant,
+    unix_ms: u64,
+}
+
+impl Inicio {
+    fn nuevo() -> Self {
+        Self {
+            instante: Instant::now(),
+            unix_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |transcurrido| transcurrido.as_millis() as u64),
+        }
+    }
+}
+
 pub struct Recorder {
-    start: Instant,
-    started_at_unix_ms: u64,
+    /// Cero del reloj de la sesión: se re-fija al pulsar «Iniciar grabación»
+    /// (`marcar_inicio`), no al crear el `Recorder`.
+    inicio: Mutex<Inicio>,
     output_path: PathBuf,
     capture_backend: &'static str,
     /// Área unión de los monitores detectados: (min_x, min_y, max_x, max_y).
@@ -48,6 +67,8 @@ pub struct Recorder {
     finished: AtomicBool,
     /// Grabación de pantalla (MP4) sincronizada con esta sesión.
     video: Arc<crate::video::ScreenRecorder>,
+    /// Transcripción del micro con marcas de tiempo (whisper.cpp).
+    transcripcion: Arc<crate::transcripcion::Transcriptor>,
 }
 
 /// Carpeta de una sesión de grabación: `output/<n>` bajo `base`, con `n` =
@@ -95,13 +116,8 @@ impl Recorder {
         environment: Vec<String>,
         output_path: PathBuf,
     ) -> Self {
-        let start = Instant::now();
-        let started_at_unix_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_millis() as u64);
         Self {
-            start,
-            started_at_unix_ms,
+            inicio: Mutex::new(Inicio::nuevo()),
             output_path,
             capture_backend,
             bounds: None,
@@ -109,6 +125,7 @@ impl Recorder {
             state: Mutex::new(State::default()),
             finished: AtomicBool::new(false),
             video: Arc::new(crate::video::ScreenRecorder::new()),
+            transcripcion: Arc::new(crate::transcripcion::Transcriptor::new()),
         }
     }
 
@@ -121,11 +138,30 @@ impl Recorder {
         &self.video
     }
 
+    /// Transcriptor del micro: sondeo, estado y ajuste desde la interfaz.
+    pub fn transcripcion(&self) -> &Arc<crate::transcripcion::Transcriptor> {
+        &self.transcripcion
+    }
+
+    /// Lanza las capturas de audio de la sesión: micro (WAV, para transcribir)
+    /// y audio del PC (MP3), si la plataforma lo permite.
+    pub fn start_audio(&self) {
+        let wav = self.output_path.with_file_name("audio-micro.wav");
+        let mp3 = self.output_path.with_file_name("audio-pc.mp3");
+        self.transcripcion.start(&wav, &mp3, self.elapsed_ms());
+    }
+
+    /// Transcribe el WAV del micro si toca; idempotente (CLI y GUI la llaman
+    /// desde sus hilos).
+    pub fn transcribir_pendiente(&self) {
+        self.transcripcion.transcribir(&self.output_path);
+    }
+
     /// Lanza el vídeo (si está activado y hay motor) junto a esta sesión.
     pub fn start_video(self: &Arc<Self>) {
         let video_path = self.output_path.with_extension("mp4");
         self.video
-            .start(video_path, self.elapsed_ms(), self.started_at_unix_ms);
+            .start(video_path, self.elapsed_ms(), self.inicio_unix_ms());
     }
 
     pub fn add_note(&self, note: String) {
@@ -143,7 +179,25 @@ impl Recorder {
 
     /// Milisegundos transcurridos desde el arranque de la sesión.
     pub fn elapsed_ms(&self) -> u64 {
-        millis(self.start.elapsed())
+        millis(self.lock_inicio().instante.elapsed())
+    }
+
+    /// `started_at_unix_ms` de la sesión (Unix ms del arranque de la grabación).
+    pub fn inicio_unix_ms(&self) -> u64 {
+        self.lock_inicio().unix_ms
+    }
+
+    fn lock_inicio(&self) -> MutexGuard<'_, Inicio> {
+        self.inicio
+            .lock()
+            .unwrap_or_else(|envenenado| envenenado.into_inner())
+    }
+
+    /// Fija el cero del reloj: el timer, los tiempos de los eventos, el vídeo y
+    /// la transcripción empiezan aquí (al pulsar «Iniciar grabación»), aunque
+    /// el `Recorder` llevara creado un rato.
+    pub fn marcar_inicio(&self) {
+        *self.lock_inicio() = Inicio::nuevo();
     }
 
     /// Últimos `n` eventos en orden cronológico, para mostrarlos en vivo.
@@ -214,7 +268,7 @@ impl Recorder {
     }
 
     pub fn timestamp_ms(&self, now: Instant) -> u64 {
-        millis(now.saturating_duration_since(self.start))
+        millis(now.saturating_duration_since(self.lock_inicio().instante))
     }
 
     #[cfg(any(target_os = "macos", test))]
@@ -351,11 +405,13 @@ impl Recorder {
         let state = self.lock_state();
         SessionLog {
             version: SCHEMA_VERSION,
-            started_at_unix_ms: self.started_at_unix_ms,
-            duration_ms: millis(self.start.elapsed()),
+            started_at_unix_ms: self.inicio_unix_ms(),
+            duration_ms: self.elapsed_ms(),
             capture_backend: self.capture_backend,
             environment: self.lock_environment().clone(),
             video: None,
+            transcripcion: None,
+            audio_pc: None,
             events: state.events.clone(),
         }
     }
@@ -380,6 +436,10 @@ impl Recorder {
         let mut log = self.snapshot();
         self.video.stop();
         log.video = self.video.info();
+        // El micro también: el WAV debe quedar cerrado antes de transcribir.
+        self.transcripcion.parar();
+        log.transcripcion = self.transcripcion.info();
+        log.audio_pc = self.transcripcion.audio_pc();
         let event_count = log.events.len();
         let mut json = serde_json::to_vec_pretty(&log)
             .map_err(|error| format!("no se pudo serializar la sesión: {error}"))?;
@@ -421,6 +481,8 @@ impl Recorder {
             eprintln!("{error}");
             process::exit(1);
         }
+        // La transcripción corre antes de salir: en la terminal se ve el avance.
+        self.transcribir_pendiente();
         process::exit(0);
     }
 }

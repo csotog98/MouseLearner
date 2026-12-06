@@ -3,7 +3,7 @@
 //! egui/eframe no depende de GTK ni Qt y habla Wayland y X11: winit abre las
 //! librerías del sistema con dlopen, así que no hacen falta paquetes de desarrollo.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -70,7 +70,10 @@ enum Action {
     None,
     Start,
     Stop,
-    OpenFolder(String),
+    /// Vuelve a la espera con un `Recorder` nuevo: otra grabación sin reiniciar.
+    NewSession,
+    /// Abre una carpeta o un fichero con el visor del sistema.
+    Open(PathBuf),
     Exit,
 }
 
@@ -90,6 +93,10 @@ struct App {
     phase: Phase,
     /// Casilla de la ventana: grabar pantalla con audio (MP4) junto a los eventos.
     record_video: bool,
+    /// Casilla de la ventana: transcribir el micro con marcas de tiempo.
+    record_transcripcion: bool,
+    /// Ya se canceló un cierre avisando que la transcripción sigue; el próximo sale.
+    cerrar_avisado: bool,
 }
 
 impl App {
@@ -105,6 +112,7 @@ impl App {
             ..
         } = setup;
         let record_video = recorder.video().available();
+        let record_transcripcion = recorder.transcripcion().available();
         Self {
             recorder,
             server,
@@ -118,17 +126,24 @@ impl App {
             capture_message: None,
             phase: Phase::Idle,
             record_video,
+            record_transcripcion,
+            cerrar_avisado: false,
         }
     }
 
     fn start_capture(&mut self) {
         self.capture_message = None;
         self.phase = Phase::Recording;
+        // El timer y los tiempos de eventos/vídeo/transcripción empiezan aquí,
+        // al pulsar el botón, no cuando se abrió la ventana.
+        self.recorder.marcar_inicio();
 
         // El vídeo se lanza primero: su primer fotograma queda lo más cerca
         // posible del inicio de los eventos.
         self.recorder.video().set_enabled(self.record_video);
         self.recorder.start_video();
+        self.recorder.transcripcion().set_enabled(self.record_transcripcion);
+        self.recorder.start_audio();
 
         #[cfg(target_os = "linux")]
         if self.use_libinput {
@@ -179,7 +194,68 @@ impl App {
             Ok(outcome) => self.phase = Phase::Saved { outcome },
             Err(message) => self.phase = Phase::Failed { message },
         }
+        self.lanzar_transcripcion();
     }
+
+    /// Vuelve a la espera con una sesión nueva (carpeta `output/<n>` nueva)
+    /// para grabar otra vez sin reiniciar la aplicación.
+    fn nueva_sesion(&mut self) {
+        self.stop_signal = Arc::new(StopSignal::default());
+        self.capture_error = Arc::new(Mutex::new(None));
+        self.capture_message = None;
+        self.cerrar_avisado = false;
+        // Sondear de nuevo por si algo cambió (ffmpeg, gpu-screen-recorder, modelo…).
+        let recorder = Recorder::new(self.backend, self.environment.clone());
+        recorder.video().probe();
+        recorder.transcripcion().probe();
+        self.recorder = Arc::new(recorder);
+        self.record_video = self.recorder.video().available();
+        self.record_transcripcion = self.recorder.transcripcion().available();
+        self.phase = Phase::Idle;
+    }
+
+    /// Lanza la transcripción en un hilo propio si toca: el piloto indica el
+    /// avance y la ventana queda abierta y libre para cerrarse.
+    fn lanzar_transcripcion(&mut self) {
+        let transcripcion = self.recorder.transcripcion();
+        if transcripcion.is_enabled() && transcripcion.available() && transcripcion.en_curso() {
+            let recorder = Arc::clone(&self.recorder);
+            let _ = self.spawn("transcripcion", move || recorder.transcribir_pendiente());
+        }
+    }
+
+    /// Color y texto del piloto según la fase de la sesión.
+    fn estado_piloto(&self) -> (egui::Color32, String) {
+        match &self.phase {
+            Phase::Idle => (PILOTO_GRIS, "En espera".to_owned()),
+            Phase::Recording => (PILOTO_ROJO, "Grabando".to_owned()),
+            Phase::Saved { .. } => {
+                let transcripcion = self.recorder.transcripcion();
+                if transcripcion.en_curso() {
+                    (
+                        PILOTO_ROJO,
+                        "Transcribiendo el micro… (el piloto pasará a verde al terminar)".to_owned(),
+                    )
+                } else if transcripcion.is_enabled() && transcripcion.available() {
+                    (PILOTO_VERDE, "Sesión guardada · transcripción lista".to_owned())
+                } else {
+                    (PILOTO_VERDE, "Sesión guardada".to_owned())
+                }
+            }
+            Phase::Failed { .. } => (PILOTO_ROJO, "Error".to_owned()),
+        }
+    }
+}
+
+/// Colores del piloto de estado.
+const PILOTO_ROJO: egui::Color32 = egui::Color32::from_rgb(214, 80, 56);
+const PILOTO_VERDE: egui::Color32 = egui::Color32::from_rgb(96, 176, 96);
+const PILOTO_GRIS: egui::Color32 = egui::Color32::from_rgb(140, 140, 140);
+
+/// Piloto: círculo relleno junto al texto del estado.
+fn piloto(ui: &mut egui::Ui, color: egui::Color32) {
+    let (recto, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+    ui.painter().circle_filled(recto.center(), 8.0, color);
 }
 
 impl eframe::App for App {
@@ -188,9 +264,18 @@ impl eframe::App for App {
         let closing = ui.ctx().input(|input| input.viewport().close_requested());
         // F10 ya guardó y pidió este cierre: no repetir el guardado.
         if closing && matches!(self.phase, Phase::Recording) && !self.recorder.is_finished() {
-            if let Err(error) = self.recorder.save("cierre de la ventana") {
-                eprintln!("{error}");
+            match self.recorder.save("cierre de la ventana") {
+                Ok(outcome) => self.phase = Phase::Saved { outcome },
+                Err(message) => self.phase = Phase::Failed { message },
             }
+            self.lanzar_transcripcion();
+        }
+        // Con la transcripción en curso, el primer cierre se cancela y el piloto
+        // sigue rojo; el segundo deja salir (whisper termina en segundo plano y
+        // deja `transcripcion.json` en la carpeta de la sesión).
+        if closing && self.recorder.transcripcion().en_curso() && !self.cerrar_avisado {
+            self.cerrar_avisado = true;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
 
         if let Ok(mut slot) = self.capture_error.lock()
@@ -209,7 +294,8 @@ impl eframe::App for App {
 
         egui::CentralPanel::default().show(ui, |ui| self.panel(ui));
 
-        if matches!(self.phase, Phase::Recording) {
+        // Refrescar el piloto y el contador mientras haya algo en marcha.
+        if matches!(self.phase, Phase::Recording) || self.recorder.transcripcion().en_curso() {
             ui.ctx().request_repaint_after(Duration::from_millis(150));
         }
     }
@@ -223,6 +309,11 @@ impl App {
 
         ui.heading(WINDOW_TITLE);
         ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let (color, texto) = self.estado_piloto();
+            piloto(ui, color);
+            ui.label(texto);
+        });
 
         egui::Grid::new("info")
             .num_columns(2)
@@ -272,6 +363,14 @@ impl App {
                 } else if let Some(reason) = self.recorder.video().startup_note() {
                     ui.colored_label(egui::Color32::from_rgb(224, 144, 32), reason);
                 }
+                if self.recorder.transcripcion().available() {
+                    ui.checkbox(
+                        &mut self.record_transcripcion,
+                        "Grabar audio: micro (transcrito con whisper.cpp) y PC (MP3)",
+                    );
+                } else if let Some(nota) = self.recorder.transcripcion().nota_arranque() {
+                    ui.colored_label(egui::Color32::from_rgb(224, 144, 32), nota);
+                }
                 ui.add_space(6.0);
                 if ui
                     .add_sized(
@@ -299,6 +398,10 @@ impl App {
                 if !video_status.is_empty() {
                     ui.weak(video_status);
                 }
+                let transcripcion_status = self.recorder.transcripcion().texto_estado();
+                if !transcripcion_status.is_empty() {
+                    ui.weak(transcripcion_status);
+                }
                 if ui
                     .add_sized(
                         [ui.available_width(), 46.0],
@@ -325,29 +428,68 @@ impl App {
                 ui.add_space(2.0);
                 ui.label(format!("{} eventos guardados en:", outcome.event_count));
                 ui.monospace(outcome.path.display().to_string());
+                let carpeta = outcome
+                    .path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_default();
+                let transcripcion_json = carpeta.join("transcripcion.json");
+                let video_mp4 = outcome.path.with_extension("mp4");
                 if let Some(video) = self.recorder.video().info() {
                     ui.add_space(4.0);
                     ui.label(format!("Vídeo ({}) en:", video.status));
                     ui.monospace(video.file);
                 }
+                let transcripcion_status = self.recorder.transcripcion().texto_estado();
+                if !transcripcion_status.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(transcripcion_status);
+                    if self.recorder.transcripcion().en_curso() {
+                        ui.weak("Cierra de nuevo para salir sin esperar a que termine.");
+                    }
+                }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if ui.button("Abrir carpeta").clicked() {
-                        action = Action::OpenFolder(outcome.path.display().to_string());
+                        action = Action::Open(carpeta.clone());
+                    }
+                    if ui.button("Abrir session_events.json").clicked() {
+                        action = Action::Open(outcome.path.clone());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if transcripcion_json.is_file()
+                        && ui.button("Abrir transcripcion.json").clicked()
+                    {
+                        action = Action::Open(transcripcion_json.clone());
+                    }
+                    if video_mp4.is_file() && ui.button("Abrir MP4").clicked() {
+                        action = Action::Open(video_mp4.clone());
+                    }
+                });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Nueva grabación").clicked() {
+                        action = Action::NewSession;
                     }
                     if ui.button("Salir").clicked() {
                         action = Action::Exit;
                     }
                 });
                 ui.add_space(6.0);
-                ui.weak("Lanza la aplicación de nuevo para grabar otra sesión.");
+                ui.weak("«Nueva grabación» empieza otra sesión en output/<n> (n = máximo + 1).");
             }
             Phase::Failed { message } => {
                 ui.colored_label(egui::Color32::from_rgb(214, 80, 56), message);
                 ui.add_space(10.0);
-                if ui.button("Cerrar").clicked() {
-                    action = Action::Exit;
-                }
+                ui.horizontal(|ui| {
+                    if ui.button("Nueva grabación").clicked() {
+                        action = Action::NewSession;
+                    }
+                    if ui.button("Cerrar").clicked() {
+                        action = Action::Exit;
+                    }
+                });
             }
         }
 
@@ -360,7 +502,8 @@ impl App {
             Action::None => {}
             Action::Start => self.start_capture(),
             Action::Stop => self.stop_capture(),
-            Action::OpenFolder(path) => open_folder(Path::new(&path)),
+            Action::NewSession => self.nueva_sesion(),
+            Action::Open(ruta) => abrir_ruta(&ruta),
             Action::Exit => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
         }
 
@@ -425,14 +568,17 @@ fn fmt_duration(ms: u64) -> String {
     }
 }
 
-fn open_folder(path: &Path) {
+/// Abre una carpeta o un fichero con el visor del sistema (xdg-open, open o
+/// explorer). El JSON, la transcripción y el MP4 se abren como ficheros; la
+/// carpeta de la sesión, como carpeta.
+fn abrir_ruta(ruta: &Path) {
     #[cfg(target_os = "linux")]
     let opener = "xdg-open";
     #[cfg(target_os = "macos")]
     let opener = "open";
     #[cfg(target_os = "windows")]
     let opener = "explorer";
-    if let Err(error) = std::process::Command::new(opener).arg(path).spawn() {
-        eprintln!("No se pudo abrir la carpeta: {error}");
+    if let Err(error) = std::process::Command::new(opener).arg(ruta).spawn() {
+        eprintln!("No se pudo abrir {}: {error}", ruta.display());
     }
 }

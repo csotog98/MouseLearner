@@ -19,6 +19,12 @@ pub struct SessionLog {
     /// Grabación de pantalla sincronizada, si la sesión llevaba vídeo.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub video: Option<crate::video::VideoInfo>,
+    /// Transcripción del micro con marcas de tiempo, si se lleva.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcripcion: Option<crate::transcripcion::TranscripcionInfo>,
+    /// MP3 con el audio del PC capturado junto a la sesión, si lo hubo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_pc: Option<String>,
     pub events: Vec<RecordedEvent>,
 }
 

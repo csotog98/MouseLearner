@@ -254,3 +254,16 @@ fn si_output_no_se_puede_crear_la_sesion_va_a_la_base() {
     assert_eq!(allocate_session_dir(&base), base);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn marcar_inicio_reinicia_el_reloj_de_la_sesion() {
+    let path = std::env::temp_dir().join(format!("registrador-reloj-{}.json", std::process::id()));
+    let recorder = Recorder::with_output_path("test", Vec::new(), path);
+    std::thread::sleep(Duration::from_millis(50));
+    // Antes de pulsar «Iniciar grabación» el reloj corre desde la creación…
+    assert!(recorder.elapsed_ms() >= 50);
+    // …y al pulsarlo vuelve a cero (lo que ve el timer y usan los eventos).
+    recorder.marcar_inicio();
+    assert!(recorder.elapsed_ms() < 30, "el reloj no volvió a cero");
+    assert!(recorder.timestamp_ms(Instant::now()) < 30);
+}

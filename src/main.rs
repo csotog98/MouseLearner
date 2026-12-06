@@ -6,6 +6,7 @@ mod gui;
 mod model;
 mod rdev_backend;
 mod recorder;
+mod transcripcion;
 mod video;
 
 #[cfg(target_os = "linux")]
@@ -31,6 +32,8 @@ Uso: registrador_eventos [--gui | --cli] [--sin-video]
   --gui           fuerza la ventana gráfica.
   --cli           fuerza el modo terminal.
   --sin-video     no graba el MP4 de pantalla (solo eventos).
+  --sin-transcripcion
+                  no graba el audio (micro/PC) ni transcribe (whisper.cpp).
 
   La captura se detiene con F10 o Ctrl+C (terminal), con el botón
   «Detener y guardar» (ventana) o cerrando la ventana, y guarda el JSON
@@ -47,6 +50,7 @@ fn main() {
     let force_gui = args.iter().any(|arg| arg == "--gui");
     let force_cli = args.iter().any(|arg| arg == "--cli");
     let sin_video = args.iter().any(|arg| arg == "--sin-video");
+    let sin_transcripcion = args.iter().any(|arg| arg == "--sin-transcripcion");
     let use_gui = if force_cli {
         false
     } else {
@@ -56,7 +60,7 @@ fn main() {
     if use_gui {
         gui::run(prepare());
     } else {
-        run_cli(prepare(), sin_video);
+        run_cli(prepare(), sin_video, sin_transcripcion);
     }
 }
 
@@ -134,6 +138,13 @@ fn prepare() -> Setup {
         environment.push(note);
     }
 
+    // Transcripción del micro: binario whisper, modelo y micrófono.
+    recorder.transcripcion().probe();
+    if let Some(note) = recorder.transcripcion().nota_arranque() {
+        recorder.add_note(note.clone());
+        environment.push(note);
+    }
+
     Setup {
         recorder,
         server: display_server.describe(),
@@ -172,7 +183,7 @@ fn detect_layout_lines() -> (Vec<String>, Option<(f64, f64, f64, f64)>) {
     }
 }
 
-fn run_cli(setup: Setup, sin_video: bool) {
+fn run_cli(setup: Setup, sin_video: bool, sin_transcripcion: bool) {
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     let Setup {
         recorder,
@@ -184,13 +195,21 @@ fn run_cli(setup: Setup, sin_video: bool) {
     if sin_video {
         recorder.video().set_enabled(false);
     }
+    if sin_transcripcion {
+        recorder.transcripcion().set_enabled(false);
+    }
+    // El cero del reloj es aquí, al empezar la grabación, no al crear el proceso.
+    recorder.marcar_inicio();
     print_startup(&recorder, &server);
     recorder.start_video();
+    recorder.start_audio();
 
     #[cfg(target_os = "linux")]
     if use_libinput {
         let stop = Arc::new(StopSignal::default());
         linux_backend::run_until_stop(Arc::clone(&recorder), Arc::clone(&stop));
+        // F10 ya guardó la sesión; queda la transcripción del micro.
+        recorder.transcribir_pendiente();
         std::process::exit(0);
     }
 
@@ -230,6 +249,22 @@ fn print_startup(recorder: &Recorder, server: &str) {
             recorder.output_path().with_extension("mp4").display()
         );
     } else if let Some(note) = recorder.video().startup_note() {
+        println!("  {note}");
+    }
+    if recorder.transcripcion().is_enabled() && recorder.transcripcion().available() {
+        if let Some(note) = recorder.transcripcion().nota_arranque() {
+            println!("  {note}");
+        }
+        println!(
+            "             → {} + audio-pc.mp3 + transcripcion.json",
+            recorder
+                .output_path()
+                .with_file_name("audio-micro.wav")
+                .display()
+        );
+    } else if recorder.transcripcion().is_enabled()
+        && let Some(note) = recorder.transcripcion().nota_arranque()
+    {
         println!("  {note}");
     }
     println!("  Ratón:     clic y arrastre (movimiento muestreado solo al arrastrar)");

@@ -9,7 +9,17 @@
 //! | Windows | ffmpeg | `gdigrab` «desktop»: todos los monitores en un vídeo |
 //! | macOS | ffmpeg | `avfoundation` (pantalla principal; multi-monitor: un vídeo por pantalla) |
 //! | Linux X11 | ffmpeg | `x11grab` sobre el área unión de los monitores |
-//! | Linux Wayland | gpu-screen-recorder | portal xdg-desktop-portal (ffmpeg no puede capturar Wayland) |
+//! | Linux Wayland | gpu-screen-recorder | portal xdg-desktop-portal; una instancia por monitor |
+//!
+//! En Wayland el portal de KDE solo permite compartir una fuente por sesión:
+//! para grabar todos los monitores se lanza una instancia de
+//! gpu-screen-recorder por monitor (cada una con su token
+//! `-portal-session-token-filepath`, así solo se pregunta la primera vez) y al
+//! parar se componen las partes (`monitor-<n>.mp4`) en un único
+//! `session_events.mp4` con la disposición real del escritorio (`xstack` de
+//! ffmpeg). El primer diálogo corresponde al monitor más a la izquierda. El
+//! audio solo se captura en la primera instancia para no duplicarlo; la
+//! composición re-codifica con libx264 (CPU).
 //!
 //! gpu-screen-recorder es GPL-3 y ffmpeg es LGPL: lanzados como binarios
 //! separados, no obligan a cambiar la licencia de este programa.
@@ -63,6 +73,9 @@ pub struct VideoInfo {
     /// Milisegundos de sesión en el primer fotograma real, si se conoció.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_frame_offset_ms: Option<u64>,
+    /// MP4 de cada monitor (Wayland multipantalla), antes de componer.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub partes: Vec<String>,
 }
 
 /// Qué fuentes de audio se usarán.
@@ -124,15 +137,26 @@ fn is_wayland() -> bool {
     }
 }
 
+/// Un proceso de captura: una instancia de gpu-screen-recorder por monitor en
+/// Wayland, o el único ffmpeg del resto de plataformas.
 #[derive(Debug)]
-struct Running {
+struct Instancia {
     child: Child,
-    kind: BackendKind,
     ipc_path: Option<PathBuf>,
     stdin: Option<std::process::ChildStdin>,
     ts_path: Option<PathBuf>,
     log_path: PathBuf,
     video_path: PathBuf,
+}
+
+#[derive(Debug)]
+struct Running {
+    kind: BackendKind,
+    instancias: Vec<Instancia>,
+    /// Geometrías (izquierda→derecha) para componer el MP4 final.
+    monitores: Vec<crate::diagnostics::Monitor>,
+    /// MP4 final de la sesión (el compuesto cuando hay varios monitores).
+    salida: PathBuf,
 }
 
 #[derive(Debug)]
@@ -297,33 +321,59 @@ impl ScreenRecorder {
                     status: format!("error: {reason}"),
                     start_offset_ms: offset_ms,
                     first_frame_offset_ms: None,
+                    partes: Vec::new(),
                 });
             }
         }
     }
 
-    /// Elige motor, construye argumentos y crea el proceso.
+    /// Elige motor, construye argumentos y crea el proceso (o procesos: uno
+    /// por monitor en Wayland, cada uno con su diálogo del portal).
     fn launch(&self, state: &mut State, video_path: &Path) -> Result<Running, String> {
-        let log_path = log_path_for(video_path);
         #[cfg(target_os = "linux")]
         if crate::diagnostics::DisplayServer::detect() == crate::diagnostics::DisplayServer::Wayland {
             let bin = state
                 .gsr_bin
                 .clone()
                 .ok_or_else(|| "gpu-screen-recorder no está instalado".to_owned())?;
-            let ipc_path =
-                std::env::temp_dir().join(format!("registrador-video-{}.sock", std::process::id()));
-            let args = gsr_args(state.audio, &ipc_path, video_path);
-            let child = spawn_gsr(&bin, &args, &log_path)
-                .map_err(|error| format!("no se pudo lanzar gpu-screen-recorder: {error}"))?;
+            // Un diálogo del portal por monitor: el token persistente de cada
+            // índice hace que a partir de la segunda sesión no se pregunte.
+            let monitores = crate::diagnostics::detect_monitor_layout().geometrias;
+            let cantidad = monitores.len().max(1);
+            let dir = video_path.parent().unwrap_or(Path::new(".")).to_path_buf();
+            let mut instancias = Vec::new();
+            for indice in 0..cantidad {
+                let parte = if cantidad == 1 {
+                    video_path.to_owned()
+                } else {
+                    dir.join(format!("monitor-{}.mp4", indice + 1))
+                };
+                let ipc_path = std::env::temp_dir().join(format!(
+                    "registrador-video-{}-{}.sock",
+                    std::process::id(),
+                    indice + 1
+                ));
+                let token = ruta_token(indice + 1);
+                // El audio va solo en la primera instancia: las demás lo duplicarían.
+                let audio = if indice == 0 { state.audio } else { AudioPlan::None };
+                let args = gsr_args(audio, &ipc_path, &parte, token.as_deref());
+                let log_path = log_path_for(&parte);
+                let child = spawn_gsr(&bin, &args, &log_path)
+                    .map_err(|error| format!("no se pudo lanzar gpu-screen-recorder: {error}"))?;
+                instancias.push(Instancia {
+                    child,
+                    ipc_path: Some(ipc_path),
+                    stdin: None,
+                    ts_path: Some(ts_path_for(&parte)),
+                    log_path,
+                    video_path: parte,
+                });
+            }
             return Ok(Running {
-                child,
                 kind: BackendKind::Gsr,
-                ipc_path: Some(ipc_path),
-                stdin: None,
-                ts_path: Some(ts_path_for(video_path)),
-                log_path,
-                video_path: video_path.to_owned(),
+                instancias,
+                monitores,
+                salida: video_path.to_owned(),
             });
         }
 
@@ -337,25 +387,31 @@ impl ScreenRecorder {
             .and_then(|layout| layout.bounds);
         let plan = ffmpeg_inputs(os, state.audio, bounds);
         let args = ffmpeg_args(&plan, video_path);
+        let log_path = log_path_for(video_path);
         let mut child = spawn_ffmpeg(&bin, &args, &log_path)
             .map_err(|error| format!("no se pudo lanzar ffmpeg: {error}"))?;
         let stdin = child.stdin.take();
         Ok(Running {
-            child,
             kind: BackendKind::Ffmpeg,
-            ipc_path: None,
-            stdin,
-            ts_path: None,
-            log_path,
-            video_path: video_path.to_owned(),
+            instancias: vec![Instancia {
+                child,
+                ipc_path: None,
+                stdin,
+                ts_path: None,
+                log_path,
+                video_path: video_path.to_owned(),
+            }],
+            monitores: Vec::new(),
+            salida: video_path.to_owned(),
         })
     }
 }
 
 /// Argumentos de gpu-screen-recorder: portal de Wayland con sesión recordada,
-/// audio sistema+micro y sello de tiempo del primer fotograma.
+/// audio sistema+micro, sello de tiempo del primer fotograma y token propio del
+/// portal (uno por monitor: así cada instancia recuerda cuál le toca).
 #[cfg(target_os = "linux")]
-fn gsr_args(audio: AudioPlan, ipc: &Path, output: &Path) -> Vec<String> {
+fn gsr_args(audio: AudioPlan, ipc: &Path, output: &Path, token: Option<&Path>) -> Vec<String> {
     let mut args = vec![
         "-w".to_owned(),
         "portal".to_owned(),
@@ -372,11 +428,121 @@ fn gsr_args(audio: AudioPlan, ipc: &Path, output: &Path) -> Vec<String> {
         "-o".to_owned(),
         output.display().to_string(),
     ];
+    if let Some(token) = token {
+        args.push("-portal-session-token-filepath".to_owned());
+        args.push(token.display().to_string());
+    }
     if let Some(source) = audio.argument() {
         args.push("-a".to_owned());
         args.push(source.to_owned());
     }
     args
+}
+
+/// Ruta persistente del token del portal para la instancia `indice` (1..=n):
+/// cada monitor se recuerda entre sesiones y solo se pregunta la primera vez.
+#[cfg(target_os = "linux")]
+fn ruta_token(indice: usize) -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("state"))
+        })?;
+    let dir = base.join("registrador-eventos");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join(format!("portal-token-{indice}")))
+}
+
+/// Argumentos de ffmpeg para componer las partes de cada monitor en un único
+/// vídeo con la disposición real del escritorio: cada parte se escala al
+/// tamaño de su monitor y se coloca con `xstack`.
+#[cfg(target_os = "linux")]
+fn args_componer(
+    partes: &[PathBuf],
+    monitores: &[crate::diagnostics::Monitor],
+    salida: &Path,
+) -> Vec<String> {
+    let mut args = vec!["-hide_banner".to_owned(), "-loglevel".to_owned(), "warning".to_owned()];
+    for parte in partes {
+        args.push("-i".to_owned());
+        args.push(parte.display().to_string());
+    }
+    let min_x = monitores.iter().map(|m| m.x).fold(f64::INFINITY, f64::min);
+    let min_y = monitores.iter().map(|m| m.y).fold(f64::INFINITY, f64::min);
+    let mut filtros = String::new();
+    let mut disposicion = String::new();
+    for (indice, monitor) in monitores.iter().enumerate() {
+        let ancho = monitor.ancho.round().max(1.0) as i64;
+        let alto = monitor.alto.round().max(1.0) as i64;
+        filtros.push_str(&format!(
+            "[{indice}:v]scale={ancho}:{alto},fps={FPS},setsar=1[v{indice}];"
+        ));
+        if indice > 0 {
+            disposicion.push('|');
+        }
+        disposicion.push_str(&format!(
+            "{}_{}",
+            (monitor.x - min_x).round() as i64,
+            (monitor.y - min_y).round() as i64
+        ));
+    }
+    let entradas: String = (0..monitores.len()).map(|i| format!("[v{i}]")).collect();
+    filtros.push_str(&format!(
+        "{entradas}xstack=inputs={}:layout={disposicion}:fill=black[compuesto]",
+        monitores.len()
+    ));
+    args.extend([
+        "-filter_complex".to_owned(),
+        filtros,
+        "-map".to_owned(),
+        "[compuesto]".to_owned(),
+        "-map".to_owned(),
+        "0:a?".to_owned(),
+    ]);
+    args.extend([
+        "-c:v".to_owned(),
+        "libx264".to_owned(),
+        "-preset".to_owned(),
+        "veryfast".to_owned(),
+        "-crf".to_owned(),
+        "23".to_owned(),
+        "-pix_fmt".to_owned(),
+        "yuv420p".to_owned(),
+        "-c:a".to_owned(),
+        "aac".to_owned(),
+        "-b:a".to_owned(),
+        "160k".to_owned(),
+        "-y".to_owned(),
+        salida.display().to_string(),
+    ]);
+    args
+}
+
+/// Compone las partes de cada monitor en el MP4 final. Re-codifica con libx264
+/// (CPU), así que tarda un poco en sesiones largas.
+#[cfg(target_os = "linux")]
+fn componer_monitores(instancias: &[Instancia], monitores: &[crate::diagnostics::Monitor], salida: &Path) -> Result<(), String> {
+    let ffmpeg = locate_binary("ffmpeg", "FFMPEG_BIN")
+        .ok_or_else(|| "ffmpeg no está instalado".to_owned())?;
+    if monitores.len() != instancias.len() {
+        return Err("el número de monitores no coincide con el de capturas".to_owned());
+    }
+    let partes: Vec<PathBuf> = instancias.iter().map(|i| i.video_path.clone()).collect();
+    let log = salida.with_extension("composicion.log");
+    let log_archivo = std::fs::File::create(&log).map_err(|error| error.to_string())?;
+    let log_err = log_archivo.try_clone().map_err(|error| error.to_string())?;
+    let args = args_componer(&partes, monitores, salida);
+    let estado = Command::new(&ffmpeg)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_archivo))
+        .stderr(Stdio::from(log_err))
+        .status()
+        .map_err(|error| format!("no se pudo lanzar ffmpeg: {error}"))?;
+    if !estado.success() {
+        return Err(log_tail(&log));
+    }
+    Ok(())
 }
 
 impl AudioPlan {
@@ -557,18 +723,18 @@ fn ffmpeg_args(inputs: &FfmpegInputs, output: &Path) -> Vec<String> {
 }
 
 /// Fuente de monitor de la salida por defecto de PulseAudio/PipeWire: el audio del sistema.
-fn pulse_monitor_source() -> Option<String> {
+pub(crate) fn pulse_monitor_source() -> Option<String> {
     let sink = run_line("pactl", &["get-default-sink"])?;
     Some(format!("{sink}.monitor"))
 }
 
 /// Fuente de entrada por defecto: el micrófono.
-fn pulse_default_source() -> Option<String> {
+pub(crate) fn pulse_default_source() -> Option<String> {
     run_line("pactl", &["get-default-source"])
 }
 
 /// Nombres de dispositivos de audio DirectShow (Windows) según ffmpeg.
-fn dshow_audio_devices() -> Vec<String> {
+pub(crate) fn dshow_audio_devices() -> Vec<String> {
     let ffmpeg = locate_binary("ffmpeg", "FFMPEG_BIN");
     let Some(ffmpeg) = ffmpeg else {
         return Vec::new();
@@ -661,7 +827,8 @@ fn run_line(program: &str, args: &[&str]) -> Option<String> {
 }
 
 /// Busca `program` en PATH (o usa la variable de entorno `env_var` como ruta).
-fn locate_binary(program: &str, env_var: &str) -> Option<PathBuf> {
+/// En Windows prueba también la variante `.exe`.
+pub(crate) fn locate_binary(program: &str, env_var: &str) -> Option<PathBuf> {
     if let Some(path) = std::env::var_os(env_var) {
         let path = PathBuf::from(path);
         if path.is_file() {
@@ -669,9 +836,15 @@ fn locate_binary(program: &str, env_var: &str) -> Option<PathBuf> {
         }
     }
     let paths = std::env::var_os("PATH")?;
-    std::env::split_paths(&paths)
-        .map(|dir| dir.join(program))
-        .find(|candidate| candidate.is_file())
+    let con_exe = format!("{program}.exe");
+    std::env::split_paths(&paths).find_map(|dir| {
+        let directo = dir.join(program);
+        if directo.is_file() {
+            return Some(directo);
+        }
+        let con_extension = dir.join(&con_exe);
+        con_extension.is_file().then_some(con_extension)
+    })
 }
 
 /// Primera línea de `program --version` (para anotar el backend en el JSON).
@@ -739,7 +912,11 @@ fn spawn_watcher(me: Arc<ScreenRecorder>) {
                 let Some(running) = &mut state.running else {
                     return; // stop() ya hizo el trabajo
                 };
-                running.child.try_wait().ok().flatten().is_some()
+                running
+                    .instancias
+                    .first_mut()
+                    .map(|instancia| instancia.child.try_wait().ok().flatten().is_some())
+                    .unwrap_or(true)
             };
             if exited {
                 me.stop(); // clasifica el desenlace desde el MP4 y el log
@@ -758,20 +935,56 @@ impl ScreenRecorder {
             return;
         };
 
-        let result = match running.kind {
-            BackendKind::Ffmpeg => stop_ffmpeg(&mut running),
-            #[cfg(target_os = "linux")]
-            BackendKind::Gsr => stop_gsr(&mut running),
-        };
+        let mut errores: Vec<String> = Vec::new();
+        for instancia in &mut running.instancias {
+            let resultado = match running.kind {
+                BackendKind::Ffmpeg => stop_ffmpeg(instancia),
+                #[cfg(target_os = "linux")]
+                BackendKind::Gsr => stop_gsr(instancia),
+            };
+            if let Err(error) = resultado {
+                errores.push(error);
+            }
+        }
 
-        let first_frame_offset_ms =
-            read_first_frame_offset(&running.ts_path, state.base_realtime_ms)
-                .or(state.first_frame_offset_ms);
-        let status = if video_file_is_valid(&running.video_path) {
+        let first_frame_offset_ms = running
+            .instancias
+            .iter()
+            .filter_map(|instancia| {
+                read_first_frame_offset(&instancia.ts_path, state.base_realtime_ms)
+            })
+            .min()
+            .or(state.first_frame_offset_ms);
+
+        let mut partes: Vec<String> = Vec::new();
+        let status = if running.instancias.len() > 1 {
+            // Multipantalla: componer las partes en un único MP4 de escritorio.
+            #[cfg(target_os = "linux")]
+            {
+                partes = running
+                    .instancias
+                    .iter()
+                    .map(|instancia| instancia.video_path.display().to_string())
+                    .collect();
+                match componer_monitores(&running.instancias, &running.monitores, &running.salida) {
+                    Ok(()) if video_file_is_valid(&running.salida) => "guardado".to_owned(),
+                    Ok(()) => format!(
+                        "error: la composición no dejó MP4 ({})",
+                        errores.first().map(String::as_str).unwrap_or("ffmpeg sin salida")
+                    ),
+                    Err(error) => format!("error: composición: {error}"),
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = &running.monitores;
+                "error: multipantalla solo en Wayland".to_owned()
+            }
+        } else if video_file_is_valid(&running.salida) {
             "guardado".to_owned()
         } else {
-            let message = result.err().unwrap_or_default();
-            let tail = log_tail(&running.log_path).to_lowercase();
+            let message = errores.first().cloned().unwrap_or_default();
+            let tail = log_tail(&running.instancias[0].log_path).to_lowercase();
             if message.contains("cancel") || tail.contains("cancel") {
                 "cancelado".to_owned()
             } else if !message.is_empty() {
@@ -785,12 +998,13 @@ impl ScreenRecorder {
 
         state.finished = Some(VideoInfo {
             backend: describe_backend(&state),
-            file: running.video_path.display().to_string(),
-            capture: capture_label(&state),
+            file: running.salida.display().to_string(),
+            capture: capture_label(&state, running.instancias.len()),
             audio: state.audio.label().to_owned(),
             status,
             start_offset_ms: state.spawn_offset_ms,
             first_frame_offset_ms,
+            partes,
         });
         state.first_frame_offset_ms = first_frame_offset_ms;
     }
@@ -804,12 +1018,21 @@ impl ScreenRecorder {
         let running = state.running.as_ref()?;
         Some(VideoInfo {
             backend: describe_backend(&state),
-            file: running.video_path.display().to_string(),
-            capture: capture_label(&state),
+            file: running.salida.display().to_string(),
+            capture: capture_label(&state, running.instancias.len()),
             audio: state.audio.label().to_owned(),
             status: "grabando".to_owned(),
             start_offset_ms: state.spawn_offset_ms,
             first_frame_offset_ms: state.first_frame_offset_ms,
+            partes: if running.instancias.len() > 1 {
+                running
+                    .instancias
+                    .iter()
+                    .map(|instancia| instancia.video_path.display().to_string())
+                    .collect()
+            } else {
+                Vec::new()
+            },
         })
     }
 
@@ -825,24 +1048,40 @@ impl ScreenRecorder {
         // En Wayland el portal muestra un diálogo: hasta que llega el primer
         // fotograma, el usuario está decidiendo qué pantallas compartir.
         if running.kind == BackendKind::Gsr && state.first_frame_offset_ms.is_none() {
-            return "Vídeo: esperando permiso (elige monitor/es en el diálogo de pantalla)".to_owned();
+            return if running.instancias.len() > 1 {
+                format!(
+                    "Vídeo: esperando permiso (elige una pantalla en cada uno de los {} diálogos, de izquierda a derecha)",
+                    running.instancias.len()
+                )
+            } else {
+                "Vídeo: esperando permiso (elige monitor/es en el diálogo de pantalla)".to_owned()
+            };
         }
         "Vídeo: grabando".to_owned()
     }
 
-    /// Lee el `.ts` del primer fotograma (gpu-screen-recorder) cuando aparezca.
+    /// Lee los `.ts` del primer fotograma (gpu-screen-recorder) y se queda con
+    /// el más temprano de todas las instancias.
     fn read_first_frame_from_ts(&self) {
-        let (ts_path, base) = {
+        let (ts_paths, base) = {
             let state = self.lock();
             let Some(running) = &state.running else {
                 return;
             };
-            match &running.ts_path {
-                Some(ts_path) => (ts_path.clone(), state.base_realtime_ms),
-                None => return,
-            }
+            (
+                running
+                    .instancias
+                    .iter()
+                    .filter_map(|instancia| instancia.ts_path.clone())
+                    .collect::<Vec<_>>(),
+                state.base_realtime_ms,
+            )
         };
-        if let Some(offset) = read_first_frame_offset(&Some(ts_path), base) {
+        let offsets: Vec<u64> = ts_paths
+            .iter()
+            .filter_map(|ts_path| read_first_frame_offset(&Some(ts_path.clone()), base))
+            .collect();
+        if let Some(offset) = offsets.into_iter().min() {
             let mut state = self.lock();
             state.first_frame_offset_ms = Some(offset);
         }
@@ -850,26 +1089,26 @@ impl ScreenRecorder {
 }
 
 /// Desenlace de ffmpeg: «q» por stdin, SIGINT/kill como escalada.
-fn stop_ffmpeg(running: &mut Running) -> Result<(), String> {
-    if let Some(mut stdin) = running.stdin.take() {
+fn stop_ffmpeg(instancia: &mut Instancia) -> Result<(), String> {
+    if let Some(mut stdin) = instancia.stdin.take() {
         let _ = stdin.write_all(b"q");
         let _ = stdin.flush();
         drop(stdin);
     }
-    if !wait_exit(&mut running.child, STOP_GRACE) {
+    if !wait_exit(&mut instancia.child, STOP_GRACE) {
         #[cfg(unix)]
-        if running.kind == BackendKind::Ffmpeg {
+        {
             // SAFETY: enviar SIGINT a un pid propio (hijo) es inofensivo si ya salió.
-            unsafe { libc::kill(running.child.id() as libc::pid_t, libc::SIGINT) };
-            if !wait_exit(&mut running.child, Duration::from_secs(2)) {
-                let _ = running.child.kill();
+            unsafe { libc::kill(instancia.child.id() as libc::pid_t, libc::SIGINT) };
+            if !wait_exit(&mut instancia.child, Duration::from_secs(2)) {
+                let _ = instancia.child.kill();
             }
         }
         #[cfg(not(unix))]
         {
-            let _ = running.child.kill();
+            let _ = instancia.child.kill();
         }
-        let _ = running.child.wait();
+        let _ = instancia.child.wait();
     }
     Ok(())
 }
@@ -877,19 +1116,19 @@ fn stop_ffmpeg(running: &mut Running) -> Result<(), String> {
 /// Desenlace de gpu-screen-recorder: IPC «stop» (responde cuando el MP4 está
 /// guardado), SIGINT de reserva y SIGKILL como último recurso.
 #[cfg(target_os = "linux")]
-fn stop_gsr(running: &mut Running) -> Result<(), String> {
-    let ipc = running.ipc_path.clone();
+fn stop_gsr(instancia: &mut Instancia) -> Result<(), String> {
+    let ipc = instancia.ipc_path.clone();
     let ipc_result = ipc.as_deref().map_or_else(
         || Err("sin socket IPC".to_owned()),
         ipc_stop,
     );
     if ipc_result.is_err() {
         // SAFETY: pid hijo propio; si ya salió, la señal no tiene efecto.
-        unsafe { libc::kill(running.child.id() as libc::pid_t, libc::SIGINT) };
+        unsafe { libc::kill(instancia.child.id() as libc::pid_t, libc::SIGINT) };
     }
-    if !wait_exit(&mut running.child, STOP_GRACE) {
-        let _ = running.child.kill();
-        let _ = running.child.wait();
+    if !wait_exit(&mut instancia.child, STOP_GRACE) {
+        let _ = instancia.child.kill();
+        let _ = instancia.child.wait();
     }
     ipc_result
 }
@@ -1006,9 +1245,13 @@ fn describe_backend(state: &State) -> String {
     "vídeo".to_owned()
 }
 
-fn capture_label(state: &State) -> String {
+fn capture_label(state: &State, cantidad: usize) -> String {
     if state.gsr_bin.is_some() && is_wayland() {
-        return "portal".to_owned();
+        return if cantidad > 1 {
+            format!("portal ({cantidad} monitores)")
+        } else {
+            "portal".to_owned()
+        };
     }
     match target_os() {
         TargetOs::Linux => "x11grab".to_owned(),
@@ -1092,6 +1335,7 @@ mod tests {
             AudioPlan::SystemAndMic,
             Path::new("/tmp/registro.sock"),
             Path::new("/tmp/v.mp4"),
+            Some(Path::new("/estado/portal-token-1")),
         );
         let find = |name: &str| args.iter().position(|arg| arg == name).map(|index| args[index + 1].clone());
         assert_eq!(find("-w").as_deref(), Some("portal"));
@@ -1099,6 +1343,35 @@ mod tests {
         assert_eq!(find("-write-first-frame-ts").as_deref(), Some("yes"));
         assert_eq!(find("-ipc").as_deref(), Some("/tmp/registro.sock"));
         assert_eq!(find("-a").as_deref(), Some("default_output|default_input"));
+        assert_eq!(
+            find("-portal-session-token-filepath").as_deref(),
+            Some("/estado/portal-token-1")
+        );
+    }
+
+    #[test]
+    fn composicion_coloca_cada_monitor_en_su_posicion() {
+        use crate::diagnostics::Monitor;
+        let monitores = vec![
+            Monitor { nombre: "DP-1".into(), x: 0.0, y: 0.0, ancho: 2560.0, alto: 1440.0 },
+            Monitor { nombre: "DP-2".into(), x: 2560.0, y: 0.0, ancho: 2560.0, alto: 1440.0 },
+        ];
+        let partes = vec![PathBuf::from("/s/monitor-1.mp4"), PathBuf::from("/s/monitor-2.mp4")];
+        let args = args_componer(&partes, &monitores, Path::new("/s/session_events.mp4"));
+        let filtro = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|indice| args[indice + 1].clone())
+            .unwrap();
+        assert!(filtro.contains("scale=2560:1440"), "filtro: {filtro}");
+        assert!(filtro.contains("xstack=inputs=2:layout=0_0|2560_0"), "filtro: {filtro}");
+        assert!(filtro.ends_with("[compuesto]"), "filtro: {filtro}");
+        assert_eq!(
+            args.iter().filter(|arg| arg.as_str() == "-i").count(),
+            2
+        );
+        assert_eq!(args.last().unwrap(), "/s/session_events.mp4");
+        assert!(args.contains(&"0:a?".to_owned()));
     }
 
     #[test]

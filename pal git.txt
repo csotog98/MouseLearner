@@ -11,5 +11,6 @@ cd /home/username9098/Desktop/ProyectoIA/Godots/Proyectos/new-mc
 npx @deepseek-ai/dsh web
 
 cd /home/username9098/registrador_eventos/
+vibe --resume
 vibe
 vibe --setup

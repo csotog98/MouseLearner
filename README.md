@@ -76,6 +76,18 @@ cargo run --release
 cat output/1/session_events.json   # cada sesión va a su carpeta: output/1, output/2, …
 ```
 
+Cada sesión además graba el audio del PC en `audio-pc.mp3` (Linux/Windows;
+macOS no permite capturar el audio del sistema) y, con `whisper.cpp` instalado
+y un modelo ggml en `~/.cache/whisper/`, el micro en `audio-micro.wav`, que se
+transcribe con marcas de tiempo relativas al inicio de la sesión (campo
+`transcripcion` del JSON).
+Ejemplo del modelo:
+
+```bash
+curl -L --create-dirs -o ~/.cache/whisper/ggml-base.bin \
+    https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin
+```
+
 También hay ventana gráfica:
 
 ```bash
