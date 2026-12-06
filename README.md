@@ -73,7 +73,7 @@ intenta devolver el JSON al usuario real.
 ```bash
 cargo run --release
 # Detener: F10 o Ctrl+C
-cat session_events.json
+cat output/1/session_events.json   # cada sesión va a su carpeta: output/1, output/2, …
 ```
 
 También hay ventana gráfica:

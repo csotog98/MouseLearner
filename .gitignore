@@ -1,4 +1,5 @@
 /target
 /session_events.json
+/output/
 /.cargo-home/
 /.probe/

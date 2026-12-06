@@ -50,14 +50,42 @@ pub struct Recorder {
     video: Arc<crate::video::ScreenRecorder>,
 }
 
+/// Carpeta de una sesión de grabación: `output/<n>` bajo `base`, con `n` =
+/// mayor número ya presente + 1 (una grabación, una carpeta; el número nunca
+/// se reutiliza y las entradas no numéricas de `output/` se ignoran). La
+/// carpeta de sesión queda creada; si no se puede crear, devuelve `base`
+/// para no perder la sesión por un problema de permisos.
+pub fn allocate_session_dir(base: &Path) -> PathBuf {
+    let output_root = base.join("output");
+    if std::fs::create_dir_all(&output_root).is_err() {
+        return base.to_path_buf();
+    }
+    let mut next: u64 = 1;
+    for entry in std::fs::read_dir(&output_root).into_iter().flatten().flatten() {
+        if let Ok(numero) = entry.file_name().to_string_lossy().parse::<u64>() {
+            next = next.max(numero + 1);
+        }
+    }
+    // create_dir es atómico: si otra instancia tomara el número, se avanza.
+    loop {
+        let dir = output_root.join(next.to_string());
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return dir,
+            Err(_) if next < u64::MAX => next += 1,
+            Err(_) => return output_root,
+        }
+    }
+}
+
 impl Recorder {
     pub fn new(capture_backend: &'static str, environment: Vec<String>) -> Self {
         #[cfg(target_os = "linux")]
         let output_path = crate::linux_files::output_path();
         #[cfg(not(target_os = "linux"))]
-        let output_path = std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(SESSION_FILE);
+        let output_path = {
+            let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            allocate_session_dir(&base).join(SESSION_FILE)
+        };
         Self::with_output_path(capture_backend, environment, output_path)
     }
 

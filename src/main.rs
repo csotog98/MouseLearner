@@ -34,7 +34,8 @@ Uso: registrador_eventos [--gui | --cli] [--sin-video]
 
   La captura se detiene con F10 o Ctrl+C (terminal), con el botón
   «Detener y guardar» (ventana) o cerrando la ventana, y guarda el JSON
-  junto al vídeo si lo hubo.
+  y el vídeo (si lo hubo) en output/<n>/ (1, 2, …) dentro del directorio
+  actual: una carpeta por sesión.
 ";
 
 fn main() {

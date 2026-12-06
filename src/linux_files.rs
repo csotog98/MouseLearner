@@ -23,25 +23,28 @@ fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// Ruta base para `session_events.json`: el directorio del usuario real si el
-/// directorio actual no es escribible por él, o el directorio actual en otro caso.
+/// Carpeta de salida: `output` dentro del directorio base, creada si falta.
+/// Ruta para `session_events.json`: carpeta de sesión numerada
+/// (`output/<n>`) del directorio real del usuario si el directorio actual no
+/// es suyo, o de este en otro caso.
 pub fn output_path() -> PathBuf {
     let file_name = "session_events.json";
     let current = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
     if !invoked_by_other_user() {
-        return current.join(file_name);
+        return crate::recorder::allocate_session_dir(&current).join(file_name);
     }
 
     let target = sudo_home().unwrap_or_else(|| PathBuf::from("/tmp"));
     let dir_owned_by_target = fs::metadata(&current)
         .map(|metadata| Some(metadata.st_uid()) == sudo_uid())
         .unwrap_or(false);
-    if dir_owned_by_target {
-        current.join(file_name)
+    let base = if dir_owned_by_target {
+        current
     } else {
-        target.join(file_name)
-    }
+        target
+    };
+    crate::recorder::allocate_session_dir(&base).join(file_name)
 }
 
 fn sudo_uid() -> Option<u32> {

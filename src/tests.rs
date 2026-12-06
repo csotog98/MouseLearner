@@ -4,7 +4,14 @@ use crate::model::{DRAG_THRESHOLD_PX, Gesture, Modifiers, MouseButton, RecordedE
 use crate::recorder::Recorder;
 
 fn recorder() -> Recorder {
-    Recorder::new("test", vec!["servidor_grafico: test".to_owned()])
+    // Ruta temporal: `new` ahora crea carpeta de sesión real, y los tests no
+    // deben dejar huella en output/ del proyecto.
+    let path = std::env::temp_dir().join(format!(
+        "registrador-tests-{}-{}.json",
+        std::process::id(),
+        Instant::now().elapsed().as_nanos()
+    ));
+    Recorder::with_output_path("test", vec!["servidor_grafico: test".to_owned()], path)
 }
 
 fn click(recorder: &Recorder, from: (f64, f64), to: (f64, f64)) -> SessionLog {
@@ -211,4 +218,39 @@ fn las_coordenadas_se_acotan_al_area_de_los_monitores() {
     // Un clic con coordenadas imposibles tampoco rompe la pista.
     recorder.on_button(MouseButton::Left, true, -100.0, -100.0, Instant::now());
     assert_eq!(recorder.last_position(), (0.0, 0.0));
+}
+
+#[test]
+fn cada_sesion_graba_en_una_carpeta_numerada_nueva() {
+    use crate::recorder::allocate_session_dir;
+    let base = std::env::temp_dir().join(format!("registrador-sesiones-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+
+    let primera = allocate_session_dir(&base);
+    assert_eq!(primera, base.join("output").join("1"));
+    assert!(primera.is_dir());
+
+    let segunda = allocate_session_dir(&base);
+    assert_eq!(segunda, base.join("output").join("2"));
+
+    // Las carpetas no numéricas no cuentan; tras un hueco alto, sigue el máximo.
+    std::fs::create_dir_all(base.join("output").join("viejo")).unwrap();
+    assert_eq!(allocate_session_dir(&base), base.join("output").join("3"));
+    std::fs::create_dir_all(base.join("output").join("7")).unwrap();
+    assert_eq!(allocate_session_dir(&base), base.join("output").join("8"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn si_output_no_se_puede_crear_la_sesion_va_a_la_base() {
+    use crate::recorder::allocate_session_dir;
+    let base = std::env::temp_dir().join(format!("registrador-sesiones2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    // Un fichero ocupa el lugar de la carpeta output: sin carpeta de sesión,
+    // la sesión debe poder guardarse igualmente en la base.
+    std::fs::write(base.join("output"), b"ocupa el lugar de la carpeta").unwrap();
+    assert_eq!(allocate_session_dir(&base), base);
+    let _ = std::fs::remove_dir_all(&base);
 }
