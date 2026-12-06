@@ -1,0 +1,16 @@
+[package]
+name = "registrador_eventos"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ctrlc = { version = "=3.5.3", features = ["termination"] }
+eframe = { version = "=0.38.0", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+mouse_position = "=0.1.4"
+rdev = "=0.5.3"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+input = { version = "=0.10.0", default-features = false, features = ["libinput_1_21", "libinput_1_23", "udev"] }
+libc = "=0.2.191"

@@ -1,0 +1,12 @@
+#!/usr/bin/env xdg-open
+[Desktop Entry]
+Type=Application
+Name=Registrador de eventos
+GenericName=Grabador de ratón y teclado
+Comment=Graba clics, arrastres y teclas y los guarda en un JSON
+Exec=/home/username9098/registrador_eventos/target/release/registrador_eventos --gui
+Path=/home/username9098/registrador_eventos
+Icon=input-mouse
+Terminal=false
+Categories=Utility;
+Keywords=grabador;teclado;ratón;eventos;

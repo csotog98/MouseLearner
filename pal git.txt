@@ -1,0 +1,15 @@
+git add .
+git commit -m "Describe"
+git push
+
+scons platform=windows target=template_debug arch=x86_64 -j8
+scons platform=windows target=template_release arch=x86_64 -j8
+
+bash cpp/build_fast_terrain.sh
+
+cd /home/username9098/Desktop/ProyectoIA/Godots/Proyectos/new-mc
+npx @deepseek-ai/dsh web
+
+cd /home/username9098/registrador_eventos/
+vibe
+vibe --setup
