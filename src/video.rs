@@ -240,13 +240,7 @@ impl ScreenRecorder {
     /// Línea descriptiva del motor y del audio, para el arranque y el JSON.
     pub fn describe(&self) -> Option<String> {
         let state = self.lock();
-        let wayland = is_wayland();
-        let backend = if wayland {
-            state.gsr_version.as_ref().map(|version| format!("gpu-screen-recorder {version}"))
-        } else {
-            state.ffmpeg_version.as_ref().map(|version| format!("ffmpeg {version}"))
-        }?;
-        Some(format!("{backend} · audio: {}", state.audio.label()))
+        describe_from(&state)
     }
 
     /// Nota de arranque para `environment` del JSON, haya o vídeo o no.
@@ -255,7 +249,7 @@ impl ScreenRecorder {
         if let Some(reason) = &state.unavailable_reason {
             return Some(format!("vídeo: no disponible — {reason}"));
         }
-        let mut note = self.describe().map(|description| format!("vídeo: {description}"))?;
+        let mut note = describe_from(&state).map(|description| format!("vídeo: {description}"))?;
         if let Some(audio_note) = &state.audio_note {
             note.push_str(&format!(" ({audio_note})"));
         }
@@ -989,6 +983,19 @@ fn log_tail(log_path: &Path) -> String {
         .join(" | ")
 }
 
+/// Línea descriptiva a partir de un estado ya bloqueado. Libre para poder
+/// llamarla desde métodos que ya sostienen el mutex (un `self.lock()` anidado
+/// en `Mutex` estándar se bloquea a sí mismo).
+fn describe_from(state: &State) -> Option<String> {
+    let wayland = is_wayland();
+    let backend = if wayland {
+        state.gsr_version.as_ref().map(|version| format!("gpu-screen-recorder {version}"))
+    } else {
+        state.ffmpeg_version.as_ref().map(|version| format!("ffmpeg {version}"))
+    }?;
+    Some(format!("{backend} · audio: {}", state.audio.label()))
+}
+
 fn describe_backend(state: &State) -> String {
     if let Some(version) = &state.gsr_version {
         return format!("gpu-screen-recorder {version}");
@@ -1101,6 +1108,28 @@ mod tests {
         // Sesión iniciada en 1700000000000 ms → primer fotograma a +500 ms.
         assert_eq!(read_first_frame_offset(&Some(path), 1_700_000_000_000), Some(500));
         assert_eq!(read_first_frame_offset(&None, 0), None);
+    }
+
+    #[test]
+    fn nota_de_arranque_con_backend_no_se_auto_bloquea() {
+        // Antes de la corrección, startup_note() sostenía el mutex y llamaba a
+        // describe(), que intentaba tomarlo de nuevo: bloqueo mutuo de un hilo
+        // (enmascarado hasta que había un motor de vídeo instalado).
+        let recorder = ScreenRecorder::new();
+        {
+            let mut state = recorder.lock();
+            state.gsr_version = Some("6.2.1".to_owned());
+            state.ffmpeg_version = Some("9.1".to_owned());
+            state.audio = AudioPlan::SystemAndMic;
+            state.unavailable_reason = None;
+            state.audio_note = None;
+        }
+        let note = recorder.startup_note().unwrap();
+        assert!(note.starts_with("vídeo: "), "nota inesperada: {note}");
+        assert!(note.contains("audio: sistema+micro"), "nota: {note}");
+
+        recorder.lock().unavailable_reason = Some("prueba".to_owned());
+        assert_eq!(recorder.startup_note().as_deref(), Some("vídeo: no disponible — prueba"));
     }
 
     #[test]
