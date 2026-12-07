@@ -267,3 +267,80 @@ fn marcar_inicio_reinicia_el_reloj_de_la_sesion() {
     assert!(recorder.elapsed_ms() < 30, "el reloj no volvió a cero");
     assert!(recorder.timestamp_ms(Instant::now()) < 30);
 }
+
+#[test]
+fn el_recorrido_se_muestrea_tambien_sin_boton_pulsado() {
+    let recorder = recorder();
+    let start = Instant::now();
+    recorder.on_mouse_move(100.0, 100.0, start);
+    recorder.on_mouse_move(140.0, 100.0, start + Duration::from_millis(20));
+    recorder.on_mouse_move(180.0, 100.0, start + Duration::from_millis(40));
+
+    let log = recorder.snapshot();
+    let movimientos: Vec<&RecordedEvent> = log
+        .events
+        .iter()
+        .filter(|evento| matches!(evento, RecordedEvent::MouseMove { .. }))
+        .collect();
+    assert_eq!(movimientos.len(), 3, "eventos: {:?}", log.events);
+}
+
+#[test]
+fn el_temblor_del_raton_no_llena_el_json_de_puntos() {
+    let recorder = recorder();
+    let start = Instant::now();
+    recorder.on_mouse_move(100.0, 100.0, start);
+    // Un píxel de temblor: no aporta geometría y no debe guardarse.
+    recorder.on_mouse_move(101.0, 100.0, start + Duration::from_millis(20));
+    recorder.on_mouse_move(100.5, 100.5, start + Duration::from_millis(40));
+
+    let log = recorder.snapshot();
+    assert_eq!(log.events.len(), 1, "eventos: {:?}", log.events);
+}
+
+#[test]
+fn guardar_escribe_las_acciones_detectadas_junto_a_la_sesion() {
+    let recorder = recorder();
+    let start = Instant::now();
+    // Un círculo con el puntero: la acción esperada es `circulo`.
+    for indice in 0..=90u64 {
+        let angulo = (indice as f64 / 45.0) * std::f64::consts::TAU;
+        recorder.on_mouse_move(
+            600.0 + 100.0 * angulo.cos(),
+            400.0 + 100.0 * angulo.sin(),
+            start + Duration::from_millis(indice * 16),
+        );
+    }
+
+    let outcome = recorder.save("prueba de guardado").unwrap();
+    let acciones = outcome.path.with_file_name(crate::gestos::ARCHIVO);
+    let texto = std::fs::read_to_string(&acciones)
+        .unwrap_or_else(|error| panic!("no se leyó {}: {error}", acciones.display()));
+    assert!(texto.contains("\"sesion\": "), "{texto}");
+    assert!(texto.contains("\"tipo\": \"circulo\""), "{texto}");
+    std::fs::remove_file(&outcome.path).ok();
+    std::fs::remove_file(&acciones).ok();
+}
+
+#[test]
+fn el_movimiento_relativo_de_libinput_se_guarda() {
+    // El backend de Wayland acumula deltas con `relative_position` y luego llama
+    // a `on_mouse_move`: si el punto se descarta por "no haber cambiado de
+    // posición" no queda recorrido y ningún gesto se puede reconocer.
+    let recorder = recorder();
+    recorder.set_last_position(500.0, 500.0);
+    let start = Instant::now();
+    for paso in 1..=5 {
+        let (x, y) = recorder.relative_position((10.0, 4.0));
+        recorder.on_mouse_move(x, y, start + Duration::from_millis(paso * 20));
+    }
+
+    let log = recorder.snapshot();
+    assert_eq!(log.events.len(), 5, "eventos: {:?}", log.events);
+    match &log.events[4] {
+        RecordedEvent::MouseMove { x, y, .. } => {
+            assert_eq!((*x, *y), (550.0, 520.0));
+        }
+        other => panic!("se esperaba MouseMove, se obtuvo {other:?}"),
+    }
+}

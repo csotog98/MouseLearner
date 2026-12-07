@@ -2,6 +2,7 @@ use std::io::IsTerminal;
 use std::sync::Arc;
 
 mod diagnostics;
+mod gestos;
 mod gui;
 mod model;
 mod rdev_backend;
@@ -25,7 +26,7 @@ const HELP: &str = "\
 Registrador de eventos: graba ratón y teclado en session_events.json,
 y opcionalmente la pantalla con audio del sistema y micro en session_events.mp4.
 
-Uso: registrador_eventos [--gui | --cli] [--sin-video]
+Uso: registrador_eventos [--gui | --cli] [--sin-video] [--analizar <carpeta>]
 
   Sin argumentos: abre la ventana gráfica si no hay terminal y el modo
                   texto si lo hay.
@@ -34,6 +35,10 @@ Uso: registrador_eventos [--gui | --cli] [--sin-video]
   --sin-video     no graba el MP4 de pantalla (solo eventos).
   --sin-transcripcion
                   no graba el audio (micro/PC) ni transcribe (whisper.cpp).
+  --analizar <carpeta>
+                  recalcula output/<n>/acciones_detectadas.json de una sesión
+                  ya guardada, sin volver a grabar (acepta la carpeta de la
+                  sesión o su session_events.json).
 
   La captura se detiene con F10 o Ctrl+C (terminal), con el botón
   «Detener y guardar» (ventana) o cerrando la ventana, y guarda el JSON
@@ -46,6 +51,13 @@ fn main() {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         print!("{HELP}");
         return;
+    }
+    if let Some(indice) = args.iter().position(|argumento| argumento == "--analizar") {
+        let Some(objetivo) = args.get(indice + 1) else {
+            eprintln!("--analizar necesita la carpeta de la sesión (por ejemplo output/3)");
+            std::process::exit(2);
+        };
+        std::process::exit(analizar(objetivo));
     }
     let force_gui = args.iter().any(|arg| arg == "--gui");
     let force_cli = args.iter().any(|arg| arg == "--cli");
@@ -61,6 +73,61 @@ fn main() {
         gui::run(prepare());
     } else {
         run_cli(prepare(), sin_video, sin_transcripcion);
+    }
+}
+
+/// Recalcula las acciones de una sesión ya guardada y las resume en la terminal.
+fn analizar(objetivo: &str) -> i32 {
+    let ruta = std::path::Path::new(objetivo);
+    let sesion = if ruta.is_dir() {
+        ruta.join("session_events.json")
+    } else {
+        ruta.to_path_buf()
+    };
+    if !sesion.is_file() {
+        eprintln!("No existe {}", sesion.display());
+        return 2;
+    }
+    match gestos::analizar_archivo(&sesion) {
+        Ok((destino, acciones)) => {
+            let recortes = acciones
+                .iter()
+                .filter(|accion| accion.recorte.is_some())
+                .count();
+            println!("Gestos detectados: {}", acciones.len());
+            println!("  → {}", destino.display());
+            if recortes > 0 {
+                println!(
+                    "  miniaturas: {recortes} en {}/",
+                    destino.with_file_name(gestos::CARPETA_RECORTES).display()
+                );
+            }
+            for accion in &acciones {
+                let orientacion = match accion.orientacion {
+                    Some(gestos::Orientacion::Horizontal) => " horizontal",
+                    Some(gestos::Orientacion::Vertical) => " vertical",
+                    Some(gestos::Orientacion::Diagonal) => " diagonal",
+                    None => "",
+                };
+                println!(
+                    "  {:>3}. {:<9}{orientacion} {:>6.2} s → {:>6.2} s  región {}x{} en ({}, {})  confianza {:.2}",
+                    accion.id,
+                    accion.tipo.etiqueta(),
+                    accion.inicio_ms as f64 / 1000.0,
+                    accion.fin_ms as f64 / 1000.0,
+                    accion.region.ancho,
+                    accion.region.alto,
+                    accion.region.x,
+                    accion.region.y,
+                    accion.confianza,
+                );
+            }
+            0
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            1
+        }
     }
 }
 
@@ -267,6 +334,6 @@ fn print_startup(recorder: &Recorder, server: &str) {
     {
         println!("  {note}");
     }
-    println!("  Ratón:     clic y arrastre (movimiento muestreado solo al arrastrar)");
+    println!("  Ratón:     recorrido completo (gestos en acciones_detectadas.json)");
     println!("  Teclado:   teclas y atajos; el archivo puede contener datos sensibles");
 }

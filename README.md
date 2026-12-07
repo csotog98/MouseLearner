@@ -135,12 +135,55 @@ El archivo incluye metadatos de entorno y eventos normalizados:
 }
 ```
 
-- Movimiento solo durante arrastre y como máximo a ~60 Hz.
+- El recorrido del ratón se muestrea siempre (máximo ~60 Hz y con 4 px de
+  avance mínimo; con el puntero parado se guarda un punto de referencia cada
+  250 ms). Ese recorrido es la materia prima de los gestos.
 - `mouse_up.gesture` distingue `click` de `drag` con umbral de 5 px.
 - `drag` es un resumen derivado que se emite después de `mouse_up`.
 - Las teclas son posiciones físicas QWERTY; los modificadores activos van en
   `modifiers`.
 - `environment` y `capture_backend` permiten diagnosticar por qué no hay eventos.
+
+## Gestos detectados (`acciones_detectadas.json`)
+
+Junto al JSON de la sesión se escribe `acciones_detectadas.json` con los gestos
+que se reconocen sobre el recorrido del ratón. Son hechos geométricos, no
+intenciones: un «recuadro» puede ser seleccionar una zona o arrastrar un
+archivo, y un «clic» puede pulsar un botón o señalar un texto.
+
+```json
+{
+  "version": 1,
+  "sesion": "session_events.json",
+  "umbrales": { "pausa_ms": 500, "quieto_ms": 300, "vueltas_circulo": 0.9, "…": 0 },
+  "pantallas": [{ "nombre": "DP-1", "x": 0.0, "y": 0.0, "ancho": 2560.0, "alto": 1440.0 }],
+  "acciones": [
+    { "id": 1, "tipo": "circulo", "inicio_ms": 0, "fin_ms": 2880, "duracion_ms": 2880,
+      "region": { "x": 868.02, "y": 568.07, "ancho": 263.98, "alto": 263.86 },
+      "pantalla": "DP-1", "confianza": 0.95,
+      "pistas": { "puntos": 181, "recorrido_px": 1510.4, "reversiones_x": 4, "reversiones_y": 4,
+                  "vueltas": 2.0, "cobertura_perimetro": 0.31, "cierre_relativo": 0.02 } }
+  ]
+}
+```
+
+Tipos: `circulo` (caja cuadrada, radio estable y trazo cerrado), `recuadro`
+(perímetro dibujado), `zigzag` (ir y volver: `orientacion` `horizontal`,
+`vertical` o `diagonal` según qué eje oscila), `quieto` (puntero parado ≥300
+ms, sin pulsar nada), `clic`, `doble_clic` y `arrastre`. Lo que no encaja en ninguna forma no se
+emite: es preferible no inventar acciones.
+
+El vaivén se mide contando reversiones en cada eje de la caja (`reversiones_x`,
+`reversiones_y`), con una amplitud que crece con el tamaño del gesto (12 px o el
+10 % del eje) para que el temblor del pulso no cuente. Un trazo se cierra tras
+300 ms sin movimiento: es lo que separa un gesto del siguiente. Los
+`umbrales` van dentro del fichero para que el resultado sea reproducible, y
+`--analizar` recalcula el fichero sobre una sesión ya grabada sin volver a
+grabar:
+
+```bash
+./target/release/registrador_eventos --analizar output/3
+```
 
 ## Diagnóstico
 

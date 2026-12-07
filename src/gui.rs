@@ -434,6 +434,7 @@ impl App {
                     .map(Path::to_path_buf)
                     .unwrap_or_default();
                 let transcripcion_json = carpeta.join("transcripcion.json");
+                let acciones_json = carpeta.join(crate::gestos::ARCHIVO);
                 let video_mp4 = outcome.path.with_extension("mp4");
                 if let Some(video) = self.recorder.video().info() {
                     ui.add_space(4.0);
@@ -465,6 +466,15 @@ impl App {
                     }
                     if video_mp4.is_file() && ui.button("Abrir MP4").clicked() {
                         action = Action::Open(video_mp4.clone());
+                    }
+                    if acciones_json.is_file()
+                        && ui.button("Abrir acciones_detectadas.json").clicked()
+                    {
+                        action = Action::Open(acciones_json.clone());
+                    }
+                    let recortes = carpeta.join(crate::gestos::CARPETA_RECORTES);
+                    if recortes.is_dir() && ui.button("Abrir recortes").clicked() {
+                        action = Action::Open(recortes.clone());
                     }
                 });
                 ui.add_space(10.0);

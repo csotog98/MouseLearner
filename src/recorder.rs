@@ -15,8 +15,13 @@ use crate::model::{
     millis, round2,
 };
 
-/// Frecuencia máxima con la que se muestrea el ratón durante un arrastre (~60 Hz).
+/// Frecuencia máxima con la que se muestrea el recorrido del ratón (~60 Hz).
 const MOVE_SAMPLE_INTERVAL: Duration = Duration::from_millis(16);
+/// Desplazamiento mínimo para guardar un punto nuevo del recorrido.
+const MOVE_MIN_STEP_PX: f64 = 4.0;
+/// Con el puntero parado se guarda un punto de referencia cada este tiempo, para
+/// que la quietud (un «quieto») tenga marcas temporales en el JSON.
+const MOVE_STILL_INTERVAL: Duration = Duration::from_millis(250);
 #[cfg(not(target_os = "linux"))]
 const SESSION_FILE: &str = "session_events.json";
 
@@ -27,6 +32,8 @@ struct State {
     drags: std::collections::HashMap<MouseButton, ActiveDrag>,
     last_position: Option<(f64, f64)>,
     last_move_sample: Option<Instant>,
+    /// Último punto muestreado, para el filtro por distancia.
+    last_sampled_position: Option<(f64, f64)>,
 }
 
 struct ActiveDrag {
@@ -279,34 +286,33 @@ impl Recorder {
     pub fn on_mouse_move(&self, x: f64, y: f64, now: Instant) {
         let (x, y) = self.clamp_position(x, y);
         let mut state = self.lock_state();
-        if state.last_position == Some((x, y)) {
-            return;
-        }
+        // Ojo: no comparar con `last_position`, porque `relative_position` ya lo
+        // dejó actualizado y en Wayland (libinput) eso descartaba todos los
+        // puntos. El filtro real es el de distancia e intervalo, más abajo.
         state.last_position = Some((x, y));
-
-        if state.drags.is_empty() {
-            return;
-        }
 
         for drag in state.drags.values_mut() {
             let distance = (x - drag.start_x).hypot(y - drag.start_y);
             drag.max_distance_px = drag.max_distance_px.max(distance);
         }
 
-        // No se muestrea el movimiento hasta que el gesto supera el umbral de arrastre:
-        // así un clic con temblor mínimo no llena el archivo de eventos.
-        let drag_started = state
-            .drags
-            .values()
-            .any(|drag| drag.max_distance_px > DRAG_THRESHOLD_PX);
-        if !drag_started {
+        // El recorrido se muestrea siempre, con o sin botón pulsado: los gestos
+        // del ratón (círculo, zigzag, quieto) se reconocen después en `gestos.rs`.
+        // El filtro por distancia evita llenar el archivo de puntos redundantes y
+        // el punto de quietud deja marcas temporales cuando el puntero se para.
+        if state
+            .last_move_sample
+            .is_some_and(|last| now.saturating_duration_since(last) < MOVE_SAMPLE_INTERVAL)
+        {
             return;
         }
-
-        let sample_due = state
+        let avanzado = state
+            .last_sampled_position
+            .is_some_and(|(previo_x, previo_y)| (x - previo_x).hypot(y - previo_y) >= MOVE_MIN_STEP_PX);
+        let referencia_vencida = state
             .last_move_sample
-            .is_none_or(|last| now.saturating_duration_since(last) >= MOVE_SAMPLE_INTERVAL);
-        if !sample_due {
+            .is_none_or(|last| now.saturating_duration_since(last) >= MOVE_STILL_INTERVAL);
+        if !avanzado && !referencia_vencida {
             return;
         }
 
@@ -316,6 +322,7 @@ impl Recorder {
             y: round2(y),
         });
         state.last_move_sample = Some(now);
+        state.last_sampled_position = Some((x, y));
     }
 
     pub fn on_button(&self, button: MouseButton, pressed: bool, x: f64, y: f64, now: Instant) {
@@ -452,6 +459,22 @@ impl Recorder {
 
         write_result
             .map_err(|error| format!("no se pudo escribir {}: {error}", self.output_path.display()))?;
+
+        // Gestos reconocidos (círculo, recuadro, zigzag, quieto, clic…): un
+        // fichero aparte, derivado, que se puede recalcular con `--analizar`.
+        let offset_video_ms = log.video.as_ref().map_or(0, |video| {
+            video
+                .first_frame_offset_ms
+                .unwrap_or(video.start_offset_ms)
+        });
+        if let Err(error) = crate::gestos::escribir(
+            &self.output_path,
+            &log.events,
+            log.duration_ms,
+            offset_video_ms,
+        ) {
+            eprintln!("Aviso: no se pudieron detectar gestos: {error}");
+        }
 
         println!(
             "\nCaptura detenida ({reason}). {event_count} eventos guardados en {}",
