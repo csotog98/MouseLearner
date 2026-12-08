@@ -5,9 +5,9 @@
 //! los gestos reconocidos, su ventana temporal y la región de pantalla que
 //! abarcan.
 //!
-//! Son **hechos geométricos, no intenciones**: un «recuadro» puede ser
-//! seleccionar una zona o arrastrar un archivo, y un «clic» puede ser pulsar un
-//! botón o señalar un texto. La intención la pondrá la capa que interprete la
+//! Son **hechos geométricos, no intenciones**: un «círculo» puede ser rodear
+//! algo o girar sobre un mapa, y un «clic» puede ser pulsar un botón o señalar
+//! un texto. La intención la pondrá la capa que interprete la
 //! transcripción del micro; aquí solo se describe lo que hizo el ratón.
 //!
 //! Todo es geometría sobre las coordenadas absolutas del escritorio, así que el
@@ -43,13 +43,7 @@ pub struct Umbrales {
     /// Silencio de movimiento que cierra un trazo (una pausa más larga separa
     /// un gesto del siguiente, aunque el puntero no se haya parado del todo).
     pub pausa_ms: u64,
-    /// Radio en el que el puntero cuenta como quieto.
-    pub quieto_radio_px: f64,
-    /// Quietud mínima para emitir un «quieto».
-    pub quieto_ms: u64,
-    /// Tope de duración de una quietud (para no alargarla hasta el fin de sesión).
-    pub quietud_tope_ms: u64,
-    /// Tamaño de la región que se asocia a un clic o a un «quieto».
+    /// Tamaño de la región que se asocia a un clic.
     pub radio_objetivo_px: f64,
     /// Paso del remuestreo del trazo por distancia.
     pub paso_muestreo_px: f64,
@@ -72,12 +66,14 @@ pub struct Umbrales {
     pub circulo_cuadratura: f64,
     /// Cierre máximo (distancia fin-inicio / radio medio) de un círculo.
     pub circulo_cierre: f64,
-    /// Lado mínimo de la caja de un recuadro.
-    pub recuadro_lado_minimo_px: f64,
-    /// Fracción de perímetro que el trazo debe recorrer para ser un recuadro.
-    pub recuadro_cobertura: f64,
-    /// Tolerancia al comprobar si el trazo pasa por un punto del perímetro.
-    pub perimetro_tolerancia_px: f64,
+    /// Fracción del giro que debe ir en el mismo sentido para ser un círculo:
+    /// un vaivén acumula giro a favor y en contra aunque la suma dé una vuelta.
+    pub giro_consistente: f64,
+    /// Duración mínima de un círculo (acción completa, repeticiones incluidas):
+    /// un giro así exige tiempo; menos es un vaivén o un temblor.
+    pub circulo_duracion_ms: u64,
+    /// Pulsación máxima de un clic: mantener el botón más tiempo no es un clic.
+    pub clic_max_ms: u64,
     /// Ventana máxima entre dos clics para considerarlos doble clic.
     pub doble_clic_ms: u64,
     /// Separación máxima entre dos clics de un doble clic.
@@ -90,9 +86,6 @@ impl Default for Umbrales {
     fn default() -> Self {
         Self {
             pausa_ms: 300,
-            quieto_radio_px: 6.0,
-            quieto_ms: 300,
-            quietud_tope_ms: 5_000,
             radio_objetivo_px: 48.0,
             paso_muestreo_px: 8.0,
             reversion_amplitud_px: 12.0,
@@ -103,10 +96,10 @@ impl Default for Umbrales {
             vueltas_circulo: 0.9,
             radio_consistencia: 1.8,
             circulo_cuadratura: 0.5,
-            circulo_cierre: 0.6,
-            recuadro_lado_minimo_px: 30.0,
-            recuadro_cobertura: 0.6,
-            perimetro_tolerancia_px: 12.0,
+            circulo_cierre: 0.25,
+            giro_consistente: 0.75,
+            circulo_duracion_ms: 800,
+            clic_max_ms: 500,
             doble_clic_ms: 400,
             doble_clic_distancia_px: 8.0,
             recorrido_minimo_px: 40.0,
@@ -119,9 +112,7 @@ impl Default for Umbrales {
 #[serde(rename_all = "snake_case")]
 pub enum TipoAccion {
     Circulo,
-    Recuadro,
     Zigzag,
-    Quieto,
     Clic,
     DobleClic,
     Arrastre,
@@ -132,9 +123,7 @@ impl TipoAccion {
     pub fn etiqueta(self) -> &'static str {
         match self {
             Self::Circulo => "círculo",
-            Self::Recuadro => "recuadro",
             Self::Zigzag => "zigzag",
-            Self::Quieto => "quieto",
             Self::Clic => "clic",
             Self::DobleClic => "doble clic",
             Self::Arrastre => "arrastre",
@@ -148,8 +137,6 @@ impl TipoAccion {
 pub enum Orientacion {
     Horizontal,
     Vertical,
-    /// Vaivén en las dos direcciones a la vez: ni horizontal ni vertical.
-    Diagonal,
 }
 
 /// Rectángulo afectado por la acción, en coordenadas del escritorio virtual.
@@ -174,8 +161,8 @@ pub struct Pistas {
     pub reversiones_y: u32,
     /// Vueltas completas (1.0 = una vuelta entera).
     pub vueltas: f64,
-    /// Fracción del perímetro de la caja que el trazo recorre (0..1).
-    pub cobertura_perimetro: f64,
+    /// Fracción del giro que va en el mismo sentido (1.0 = siempre el mismo).
+    pub consistencia_giro: f64,
     /// Distancia entre el final y el inicio, relativa al radio medio.
     pub cierre_relativo: f64,
 }
@@ -202,6 +189,14 @@ pub struct Accion {
     /// (p. ej. «acciones/3.png»). Se recorta del MP4 de la sesión.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recorte: Option<String>,
+    /// Veces que se repitió el gesto en el mismo sitio (un círculo repasado).
+    /// Solo se serializa cuando hay repetición: 1 es el valor de un gesto suelto.
+    #[serde(skip_serializing_if = "es_una_repeticion")]
+    pub repeticiones: u32,
+}
+
+fn es_una_repeticion(repeticiones: &u32) -> bool {
+    *repeticiones <= 1
 }
 
 /// Pantalla con su geometría, para situar cada acción.
@@ -262,6 +257,10 @@ struct Pulsacion {
 }
 
 impl Pulsacion {
+    fn duracion(&self) -> u64 {
+        self.fin.saturating_sub(self.inicio)
+    }
+
     fn distancia(&self) -> f64 {
         (self.x1 - self.x0).hypot(self.y1 - self.y0)
     }
@@ -274,16 +273,11 @@ struct Huella {
     pulsaciones: Vec<Pulsacion>,
     /// Instantes que interrumpen un trazo (pulsaciones de botón y teclas).
     cortes: Vec<u64>,
-    /// Duración de la sesión: cota de la última quietud.
-    fin_ms: u64,
 }
 
 impl Huella {
-    fn desde_eventos(eventos: &[RecordedEvent], fin_ms: u64) -> Self {
-        let mut huella = Self {
-            fin_ms,
-            ..Self::default()
-        };
+    fn desde_eventos(eventos: &[RecordedEvent]) -> Self {
+        let mut huella = Self::default();
         let mut pulsados: Vec<(String, u64, f64, f64)> = Vec::new();
         for evento in eventos {
             match evento {
@@ -360,48 +354,6 @@ impl Huella {
         }
         salida
     }
-
-    /// Tramos con el puntero parado (candidatos a «quieto»).
-    fn quietudes(&self, umbrales: &Umbrales) -> Vec<(Punto, u64)> {
-        let mut salida = Vec::new();
-        let mut indice = 0;
-        while indice < self.puntos.len() {
-            let ancla = self.puntos[indice];
-            let mut siguiente = indice + 1;
-            while siguiente < self.puntos.len()
-                && self.puntos[siguiente].distancia(ancla) <= umbrales.quieto_radio_px
-            {
-                siguiente += 1;
-            }
-            // La quietud necesita un final observado: que el puntero se mueva o
-            // que algo la interrumpa. Un tramo abierto al final del archivo es un
-            // artefacto del cierre de la grabación, no un gesto.
-            let fin_observado = match self.puntos.get(siguiente) {
-                Some(punto) => Some(punto.t),
-                None => self
-                    .cortes
-                    .iter()
-                    .find(|corte| **corte > ancla.t && **corte <= self.fin_ms.max(ancla.t))
-                    .copied(),
-            };
-            indice = siguiente.max(indice + 1);
-            let Some(mut fin) = fin_observado else {
-                continue;
-            };
-            if let Some(corte) = self
-                .cortes
-                .iter()
-                .find(|corte| **corte > ancla.t && **corte <= fin)
-            {
-                fin = *corte;
-            }
-            fin = fin.min(ancla.t + umbrales.quietud_tope_ms);
-            if fin.saturating_sub(ancla.t) >= umbrales.quieto_ms {
-                salida.push((ancla, fin));
-            }
-        }
-        salida
-    }
 }
 
 /// Caja envolvente de un conjunto de puntos.
@@ -459,11 +411,10 @@ impl Caja {
 /// las pantallas indicadas como referencia.
 pub fn detectar(
     eventos: &[RecordedEvent],
-    duracion_ms: u64,
     pantallas: &[Pantalla],
     umbrales: &Umbrales,
 ) -> Vec<Accion> {
-    let huella = Huella::desde_eventos(eventos, duracion_ms);
+    let huella = Huella::desde_eventos(eventos);
     let mut acciones = detectar_huella(&huella, umbrales);
     situar_en_pantallas(&mut acciones, pantallas);
     acciones
@@ -472,76 +423,119 @@ pub fn detectar(
 fn detectar_huella(huella: &Huella, umbrales: &Umbrales) -> Vec<Accion> {
     let mut acciones: Vec<Accion> = Vec::new();
 
-    // Formas descritas con el puntero (con o sin botón pulsado).
+    // Formas descritas con el puntero (con o sin botón pulsado). Un trazo con
+    // varias vueltas encadena varios círculos: son varias acciones.
     for trazo in huella.trazos(umbrales) {
-        if let Some(accion) = clasificar_forma(&trazo, umbrales) {
-            acciones.push(accion);
-        }
-    }
-
-    // Quietudes: el puntero parado señalando algo.
-    for (ancla, fin) in huella.quietudes(umbrales) {
-        let ventana = (ancla.t, fin);
-        if acciones
-            .iter()
-            .any(|accion| solapan(ventana, (accion.inicio_ms, accion.fin_ms)))
-        {
-            continue;
-        }
-        // Pararse donde acaba de terminar un gesto (el final del círculo, del
-        // zigzag…) no es una pausa propia: es la cola del propio gesto.
-        let cola_de_gesto = acciones.iter().any(|accion| {
-            let dentro = ancla.x >= accion.region.x
-                && ancla.x <= accion.region.x + accion.region.ancho
-                && ancla.y >= accion.region.y
-                && ancla.y <= accion.region.y + accion.region.alto;
-            dentro
-                && ancla.t >= accion.fin_ms
-                && ancla.t - accion.fin_ms <= umbrales.pausa_ms
-        });
-        if cola_de_gesto {
-            continue;
-        }
-        let duracion = fin.saturating_sub(ancla.t);
-        acciones.push(Accion {
-            id: 0,
-            tipo: TipoAccion::Quieto,
-            inicio_ms: ancla.t,
-            fin_ms: fin,
-            duracion_ms: duracion,
-            region: Caja::centrada((ancla.x, ancla.y), umbrales.radio_objetivo_px * 2.0)
-                .expandida(0.0),
-            boton: None,
-            orientacion: None,
-            pantalla: None,
-            recorte: None,
-            confianza: round2((duracion as f64 / 900.0).clamp(0.5, 0.95)),
-            pistas: Pistas {
-                puntos: 1,
-                duracion_ms: duracion,
-                recorrido_px: 0.0,
-                reversiones_x: 0,
-                reversiones_y: 0,
-                vueltas: 0.0,
-                cobertura_perimetro: 0.0,
-                cierre_relativo: 0.0,
-            },
-        });
+        acciones.extend(clasificar_forma(&trazo, umbrales));
     }
 
     // Clics y arrastres, salvo los que ya forman parte de una forma.
     acciones.extend(acciones_de_pulsaciones(huella, &acciones, umbrales));
 
     acciones.sort_by_key(|accion| (accion.inicio_ms, accion.fin_ms));
+    // Repasar el mismo círculo no son acciones distintas: es una repetida.
+    let mut acciones = fusionar_circulos_repetidos(acciones);
+    // Un círculo exige tiempo: lo que dura menos es un vaivén o un temblor. Se
+    // mide sobre la acción ya fusionada, porque las repeticiones suman tiempo.
+    acciones.retain(|accion| {
+        accion.tipo != TipoAccion::Circulo || accion.duracion_ms > umbrales.circulo_duracion_ms
+    });
     for (indice, accion) in acciones.iter_mut().enumerate() {
         accion.id = indice as u32 + 1;
     }
     acciones
 }
 
-/// Dos ventanas temporales se solapan si comparten algún instante.
-fn solapan(a: (u64, u64), b: (u64, u64)) -> bool {
-    a.0 < b.1 && b.0 < a.1
+/// Tope de extensión de un gesto repetido, en múltiplos del tamaño de una vuelta:
+/// el conjunto de vueltas no puede ocupar mucho más que una vuelta, o el repaso
+/// se fue a otra parte de la pantalla y son acciones distintas.
+const EXTENSION_MAXIMA_REPETICIONES: f64 = 3.0;
+
+/// Fusiona círculos consecutivos dibujados en el mismo sitio: el gesto repetido
+/// cuenta como una acción con `repeticiones`. Cada vuelta se compara con la
+/// anterior (repasar es volver a pasar al lado) y la extensión total está
+/// acotada, así que un repaso que se desplaza poco a poco sigue siendo la misma
+/// acción pero dos sitios distintos no se acaban uniendo. La región de la acción
+/// fusionada es la unión de sus vueltas: es la zona que hay que mirar y recortar.
+fn fusionar_circulos_repetidos(acciones: Vec<Accion>) -> Vec<Accion> {
+    let mut salida: Vec<Accion> = Vec::with_capacity(acciones.len());
+    let mut vuelta_anterior: Option<Region> = None;
+    for accion in acciones {
+        if accion.tipo == TipoAccion::Circulo
+            && let Some(ultima) = salida.last_mut()
+            && ultima.tipo == TipoAccion::Circulo
+            && vuelta_anterior.is_some_and(|vuelta| {
+                misma_zona(&vuelta, &accion.region)
+                    && extension_razonable(&ultima.region, &accion.region)
+            })
+        {
+            ultima.repeticiones = ultima.repeticiones.saturating_add(accion.repeticiones);
+            ultima.fin_ms = ultima.fin_ms.max(accion.fin_ms);
+            ultima.duracion_ms = ultima.fin_ms.saturating_sub(ultima.inicio_ms);
+            ultima.confianza = ultima.confianza.max(accion.confianza);
+            ultima.region = union(&ultima.region, &accion.region);
+            vuelta_anterior = Some(accion.region);
+            continue;
+        }
+        vuelta_anterior = (accion.tipo == TipoAccion::Circulo).then_some(accion.region);
+        salida.push(accion);
+    }
+    salida
+}
+
+/// Rectángulo que contiene a los dos.
+fn union(a: &Region, b: &Region) -> Region {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    let derecha = (a.x + a.ancho).max(b.x + b.ancho);
+    let abajo = (a.y + a.alto).max(b.y + b.alto);
+    Region {
+        x: round2(x),
+        y: round2(y),
+        ancho: round2(derecha - x),
+        alto: round2(abajo - y),
+    }
+}
+
+/// ¿El conjunto de vueltas sigue siendo del tamaño de un gesto? Se mide contra
+/// la vuelta nueva: si la zona acumulada ocupa más de `EXTENSION_MAXIMA_REPETICIONES`
+/// veces su lado menor, el repaso se desplazó a otro sitio.
+fn extension_razonable(acumulada: &Region, nueva: &Region) -> bool {
+    let lado = nueva.ancho.min(nueva.alto);
+    if lado < 1.0 {
+        return false;
+    }
+    let zona = union(acumulada, nueva);
+    zona.ancho.max(zona.alto) <= EXTENSION_MAXIMA_REPETICIONES * lado
+}
+
+/// ¿Las dos regiones describen el mismo círculo repasado? Dos criterios: los
+/// círculos tienen que **solaparse** (centros más cerca que la suma de radios,
+/// que es lo que hace la mano al repetir el gesto en el mismo sitio) y ser de
+/// tamaño parecido (uno el doble que otro es otro gesto, no una repetición).
+fn misma_zona(region: &Region, otra: &Region) -> bool {
+    let lado = region.ancho.min(region.alto);
+    let otro_lado = otra.ancho.min(otra.alto);
+    if lado < 2.0 || otro_lado < 2.0 {
+        return false;
+    }
+    if lado.min(otro_lado) / lado.max(otro_lado) < 0.5 {
+        return false;
+    }
+    // Margen del 15 % del lado mayor: al repasar, la mano no deja los dos
+    // círculos exactamente en el mismo sitio, así que rozarse ya cuenta como el
+    // mismo gesto. El margen es pequeño a propósito: así el desplazamiento no se
+    // puede acumular y dos círculos separados siguen siendo acciones distintas.
+    let margen = 0.15 * lado.max(otro_lado);
+    let (centro_x, centro_y) = (
+        region.x + region.ancho / 2.0,
+        region.y + region.alto / 2.0,
+    );
+    let (otro_x, otro_y) = (
+        otra.x + otra.ancho / 2.0,
+        otra.y + otra.alto / 2.0,
+    );
+    (centro_x - otro_x).hypot(centro_y - otro_y) <= lado / 2.0 + otro_lado / 2.0 + margen
 }
 
 fn situar_en_pantallas(acciones: &mut [Accion], pantallas: &[Pantalla]) {
@@ -706,14 +700,18 @@ fn analizar_ejes(remuestreado: &[Punto], umbrales: &Umbrales) -> Ejes {
     }
 }
 
-/// Vueltas completas que da el trazo (suma del giro absoluto / una vuelta).
-fn vueltas(remuestreado: &[Punto]) -> f64 {
+/// Giro del trazo: `(vueltas netas, consistencia)`. Las vueltas son el giro con
+/// signo acumulado entre 2π; la consistencia es qué fracción de todo el giro
+/// (en valor absoluto) va en el mismo sentido, así que 1.0 es un trazo que gira
+/// siempre igual y valores bajos son vaivenes que se cancelan.
+fn giro(remuestreado: &[Punto]) -> (f64, f64) {
     if remuestreado.len() < 4 {
-        return 0.0;
+        return (0.0, 0.0);
     }
     let salto = 3.min(remuestreado.len() - 1);
     let mut anterior: Option<f64> = None;
     let mut total = 0.0;
+    let mut absoluto = 0.0;
     for indice in 0..(remuestreado.len() - salto) {
         let desde = remuestreado[indice];
         let hasta = remuestreado[indice + salto];
@@ -731,10 +729,121 @@ fn vueltas(remuestreado: &[Punto]) -> f64 {
                 delta += TAU;
             }
             total += delta;
+            absoluto += delta.abs();
         }
         anterior = Some(angulo);
     }
-    total.abs() / TAU
+    let vueltas = total.abs() / TAU;
+    let consistencia = if absoluto > 0.0 {
+        (total.abs() / absoluto).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (vueltas, consistencia)
+}
+
+/// Tramos `[desde, hasta)` que completan una vuelta, con el mismo criterio de
+/// giro que `vueltas`. Un trazo que encadena circulitos da varias vueltas: cada
+/// tramo es un círculo propio, y la última vuelta incompleta se descarta.
+fn tramos_de_vuelta(remuestreado: &[Punto], umbrales: &Umbrales) -> Vec<(usize, usize)> {
+    if remuestreado.len() < 4 {
+        return Vec::new();
+    }
+    let salto = 3.min(remuestreado.len() - 1);
+    let mut tramos = Vec::new();
+    let mut inicio = 0;
+    let mut acumulado = 0.0;
+    let mut anterior: Option<f64> = None;
+    // La ventana se recorta al final del trazo para no perder la última vuelta,
+    // que es justo donde acaba el gesto del usuario.
+    for indice in 0..remuestreado.len() {
+        let hasta_indice = (indice + salto).min(remuestreado.len() - 1);
+        let desde = remuestreado[indice];
+        let hasta = remuestreado[hasta_indice];
+        let (dx, dy) = (hasta.x - desde.x, hasta.y - desde.y);
+        if dx.hypot(dy) < 1.0 {
+            continue;
+        }
+        let angulo = dy.atan2(dx);
+        if let Some(previo) = anterior {
+            let mut delta = angulo - previo;
+            while delta > std::f64::consts::PI {
+                delta -= TAU;
+            }
+            while delta < -std::f64::consts::PI {
+                delta += TAU;
+            }
+            acumulado += delta;
+            if acumulado.abs() >= TAU && hasta_indice > inicio {
+                // El excedente del giro pasa a la vuelta siguiente: si se
+                // reiniciara a cero, el desfase de cada corte se acumularía y la
+                // última vuelta del gesto se perdería.
+                tramos.push((inicio, hasta_indice));
+                inicio = hasta_indice;
+                acumulado -= TAU * acumulado.signum();
+            }
+        }
+        anterior = Some(angulo);
+    }
+    // El gesto puede terminar cerrando la vuelta: cuenta como un círculo más.
+    if inicio < remuestreado.len() - 1 && acumulado.abs() / TAU >= umbrales.vueltas_circulo {
+        tramos.push((inicio, remuestreado.len()));
+    }
+    tramos
+}
+
+/// Círculo a partir de un tramo que da una vuelta completa. `crudos` es cuántos
+/// puntos de movimiento (sin remuestrear) forman el tramo.
+///
+/// El tramo ya da una vuelta por construcción, así que no se le vuelven a pedir
+/// giro ni cierre: los extremos del corte no son el principio y el final del
+/// gesto del usuario. Lo que sí se exige es un radio estable, que es lo que
+/// distingue un círculo de un garabato con vueltas.
+fn circulo_de_tramo(tramo: &[Punto], crudos: usize, umbrales: &Umbrales) -> Option<Accion> {
+    if tramo.len() < 8 {
+        return None;
+    }
+    let ratio = ratio_radial(tramo);
+    if ratio > umbrales.radio_consistencia {
+        return None;
+    }
+    // El giro tiene que ir siempre en el mismo sentido: un vaivén también
+    // completa 2π de giro acumulado, pero alternando a favor y en contra.
+    let (_, consistencia) = giro(tramo);
+    if consistencia < umbrales.giro_consistente {
+        return None;
+    }
+    let caja = Caja::desde_puntos(tramo);
+    let inicio = tramo[0].t;
+    let fin = tramo[tramo.len() - 1].t;
+    let ejes = analizar_ejes(tramo, umbrales);
+    // Cuanto más se acerca el radio mayor al medio, más redondo es el trazo.
+    let redondez = ((umbrales.radio_consistencia - ratio) / (umbrales.radio_consistencia - 1.0))
+        .clamp(0.0, 1.0);
+    Some(Accion {
+        id: 0,
+        tipo: TipoAccion::Circulo,
+        inicio_ms: inicio,
+        fin_ms: fin,
+        duracion_ms: fin.saturating_sub(inicio),
+        region: caja.expandida(MARGEN_REGION_PX),
+        boton: None,
+        orientacion: None,
+        pantalla: None,
+        recorte: None,
+        repeticiones: 1,
+        confianza: round2(0.6 + 0.35 * redondez),
+        pistas: Pistas {
+            puntos: crudos,
+            duracion_ms: fin.saturating_sub(inicio),
+            recorrido_px: round2(recorrido(tramo)),
+            reversiones_x: ejes.reversiones_x,
+            reversiones_y: ejes.reversiones_y,
+            vueltas: 1.0,
+            consistencia_giro: round2(consistencia),
+            cierre_relativo: round2(cierre_relativo(tramo)),
+        },
+    })
 }
 
 /// Relación entre el radio mayor y el medio: 1.0 es una circunferencia perfecta.
@@ -751,36 +860,6 @@ fn ratio_radial(remuestreado: &[Punto]) -> f64 {
         return f64::INFINITY;
     }
     radios.iter().cloned().fold(0.0, f64::max) / medio
-}
-
-/// Fracción del perímetro de la caja por la que pasa el trazo. Un arrastre en
-/// diagonal solo toca las esquinas; un recuadro dibujado, casi todo el borde.
-fn cobertura_perimetro(remuestreado: &[Punto], caja: &Caja, umbrales: &Umbrales) -> f64 {
-    let (x0, y0) = (caja.x, caja.y);
-    let (x1, y1) = (caja.x + caja.ancho, caja.y + caja.alto);
-    let lados = [(x0, y0, x1, y0), (x1, y0, x1, y1), (x1, y1, x0, y1), (x0, y1, x0, y0)];
-    let mut muestras = Vec::new();
-    for (ax, ay, bx, by) in lados {
-        let largo = (bx - ax).hypot(by - ay);
-        let divisiones = (largo / umbrales.paso_muestreo_px).ceil().max(1.0) as usize;
-        for division in 0..divisiones {
-            let fraccion = division as f64 / divisiones as f64;
-            muestras.push((ax + (bx - ax) * fraccion, ay + (by - ay) * fraccion));
-        }
-    }
-    if muestras.is_empty() {
-        return 0.0;
-    }
-    let tolerancia = umbrales.perimetro_tolerancia_px;
-    let cubiertas = muestras
-        .iter()
-        .filter(|(x, y)| {
-            remuestreado
-                .iter()
-                .any(|punto| (punto.x - x).hypot(punto.y - y) <= tolerancia)
-        })
-        .count();
-    cubiertas as f64 / muestras.len() as f64
 }
 
 /// Distancia entre el final y el inicio, relativa al radio medio: 0 es un
@@ -800,28 +879,28 @@ fn cierre_relativo(remuestreado: &[Punto]) -> f64 {
     remuestreado[0].distancia(remuestreado[remuestreado.len() - 1]) / radio
 }
 
-/// Clasifica un trazo como zigzag, recuadro o círculo. Lo que no encaja no se
-/// emite: es preferible no inventar acciones.
-fn clasificar_forma(puntos: &[Punto], umbrales: &Umbrales) -> Option<Accion> {
+/// Clasifica un trazo como círculo o zigzag. Lo que no encaja no se emite: es
+/// preferible no inventar acciones. Un trazo que encadena varios circulitos
+/// devuelve una acción por vuelta.
+fn clasificar_forma(puntos: &[Punto], umbrales: &Umbrales) -> Vec<Accion> {
     if puntos.len() < 4 {
-        return None;
+        return Vec::new();
     }
     let largo = recorrido(puntos);
     if largo < umbrales.recorrido_minimo_px {
-        return None;
+        return Vec::new();
     }
     let remuestreado = remuestrear(puntos, umbrales.paso_muestreo_px);
     if remuestreado.len() < 4 {
-        return None;
+        return Vec::new();
     }
     let caja = Caja::desde_puntos(&remuestreado);
     let ejes = analizar_ejes(&remuestreado, umbrales);
-    let cobertura = cobertura_perimetro(&remuestreado, &caja, umbrales);
-    let giros = vueltas(&remuestreado);
+    let (giros, consistencia) = giro(&remuestreado);
     let cierre = cierre_relativo(&remuestreado);
 
-    let inicio = puntos.first()?.t;
-    let fin = puntos.last()?.t;
+    let inicio = puntos[0].t;
+    let fin = puntos[puntos.len() - 1].t;
     let pistas = Pistas {
         puntos: puntos.len(),
         duracion_ms: fin.saturating_sub(inicio),
@@ -829,74 +908,78 @@ fn clasificar_forma(puntos: &[Punto], umbrales: &Umbrales) -> Option<Accion> {
         reversiones_x: ejes.reversiones_x,
         reversiones_y: ejes.reversiones_y,
         vueltas: round2(giros),
-        cobertura_perimetro: round2(cobertura),
+        consistencia_giro: round2(consistencia),
         cierre_relativo: round2(cierre),
     };
     let region = caja.expandida(MARGEN_REGION_PX);
     let minimas = f64::from(umbrales.reversiones_zigzag);
 
-    // 1) Recuadro: el trazo rodea el perímetro de su caja (y un vaivén no lo
-    // hace, así que no hay confusión con él).
-    let es_recuadro = caja.ancho >= umbrales.recuadro_lado_minimo_px
-        && caja.alto >= umbrales.recuadro_lado_minimo_px
-        && cobertura >= umbrales.recuadro_cobertura;
-    if es_recuadro {
-        let exceso = (cobertura - umbrales.recuadro_cobertura) / (1.0 - umbrales.recuadro_cobertura);
-        return Some(Accion {
-            id: 0,
-            tipo: TipoAccion::Recuadro,
-            inicio_ms: inicio,
-            fin_ms: fin,
-            duracion_ms: fin.saturating_sub(inicio),
-            region,
-            boton: None,
-            orientacion: None,
-            pantalla: None,
-            recorte: None,
-            confianza: round2(0.5 + 0.45 * exceso.clamp(0.0, 1.0)),
-            pistas,
-        });
+    // 1) Círculo: vuelta completa, radio estable y trazo cerrado. Cuando el
+    // trazo encadena varios circulitos, la caja del conjunto sale alargada y no
+    // describe el gesto: se trocea en vueltas y cada vuelta es un círculo.
+    if giros >= umbrales.vueltas_circulo {
+        let cuadrado = ejes.cuadratura() >= umbrales.circulo_cuadratura;
+        // El cierre solo se puede medir aquí, donde el trazo es el gesto entero:
+        // un tramo troceado acaba donde completa el giro, no donde empezó.
+        if cuadrado
+            && ratio_radial(&remuestreado) <= umbrales.radio_consistencia
+            && cierre <= umbrales.circulo_cierre
+            && consistencia >= umbrales.giro_consistente
+        {
+            let exceso = (giros - umbrales.vueltas_circulo).clamp(0.0, 1.0);
+            return vec![Accion {
+                id: 0,
+                tipo: TipoAccion::Circulo,
+                inicio_ms: inicio,
+                fin_ms: fin,
+                duracion_ms: fin.saturating_sub(inicio),
+                region,
+                boton: None,
+                orientacion: None,
+                pantalla: None,
+                recorte: None,
+                repeticiones: 1,
+                confianza: round2(0.6 + 0.35 * exceso),
+                pistas,
+            }];
+        }
+        let circulos: Vec<Accion> = tramos_de_vuelta(&remuestreado, umbrales)
+            .into_iter()
+            .filter_map(|(desde, hasta)| {
+                let tramo = &remuestreado[desde..hasta];
+                let (tramo_inicio, tramo_fin) = (tramo.first()?.t, tramo.last()?.t);
+                let crudos = puntos
+                    .iter()
+                    .filter(|punto| punto.t >= tramo_inicio && punto.t <= tramo_fin)
+                    .count();
+                circulo_de_tramo(tramo, crudos, umbrales)
+            })
+            .collect();
+        if !circulos.is_empty() {
+            return circulos;
+        }
     }
 
-    // 2) Círculo: caja cuadrada, radio estable y trazo cerrado.
-    let es_circulo = ejes.cuadratura() >= umbrales.circulo_cuadratura
-        && giros >= umbrales.vueltas_circulo
-        && ratio_radial(&remuestreado) <= umbrales.radio_consistencia
-        && cierre <= umbrales.circulo_cierre;
-    if es_circulo {
-        let exceso = (giros - umbrales.vueltas_circulo).clamp(0.0, 1.0);
-        return Some(Accion {
-            id: 0,
-            tipo: TipoAccion::Circulo,
-            inicio_ms: inicio,
-            fin_ms: fin,
-            duracion_ms: fin.saturating_sub(inicio),
-            region,
-            boton: None,
-            orientacion: None,
-            pantalla: None,
-            recorte: None,
-            confianza: round2(0.6 + 0.35 * exceso),
-            pistas,
-        });
-    }
-
-    // 3) Vaivén: subrayar o repasar una línea. Va el último porque un círculo
+    // 2) Vaivén: subrayar o repasar una línea. Va el último porque un círculo
     // también oscila en los dos ejes y se reconocería como zigzag.
     if ejes.ancho.max(ejes.alto) >= umbrales.zigzag_lado_minimo_px
         && (f64::from(ejes.reversiones_x) >= minimas || f64::from(ejes.reversiones_y) >= minimas)
     {
         let rx = f64::from(ejes.reversiones_x);
         let ry = f64::from(ejes.reversiones_y);
-        let orientacion = if rx >= minimas && rx >= umbrales.dominancia_eje * ry {
+        // Sin «diagonal»: si ningún eje domina 1.5×, gana el que más vaivenea
+        // (y en empate, el más largo, para no depender del orden de la lista).
+        let orientacion = if rx >= umbrales.dominancia_eje * ry {
             Orientacion::Horizontal
-        } else if ry >= minimas && ry >= umbrales.dominancia_eje * rx {
+        } else if ry >= umbrales.dominancia_eje * rx {
             Orientacion::Vertical
+        } else if rx > ry || (rx == ry && ejes.ancho >= ejes.alto) {
+            Orientacion::Horizontal
         } else {
-            Orientacion::Diagonal
+            Orientacion::Vertical
         };
         let dominantes = rx.max(ry) / minimas;
-        return Some(Accion {
+        return vec![Accion {
             id: 0,
             tipo: TipoAccion::Zigzag,
             inicio_ms: inicio,
@@ -907,15 +990,23 @@ fn clasificar_forma(puntos: &[Punto], umbrales: &Umbrales) -> Option<Accion> {
             orientacion: Some(orientacion),
             pantalla: None,
             recorte: None,
+            repeticiones: 1,
             confianza: round2((0.6 + 0.35 * (dominantes - 1.0)).clamp(0.6, 0.95)),
             pistas,
-        });
+        }];
     }
 
-    None
+    Vec::new()
 }
 
-/// Clic, doble clic y arrastre a partir de las pulsaciones de botón.
+/// Dos ventanas temporales se solapan si comparten algún instante.
+fn solapan(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
+
+/// Clic, doble clic y arrastre a partir de las pulsaciones de botón. Un clic es
+/// pulsar y soltar sin moverse en menos de `clic_max_ms`; el resto (moverse, o
+/// mantener el botón pulsado) es arrastre.
 fn acciones_de_pulsaciones(
     huella: &Huella,
     ya_detectadas: &[Accion],
@@ -939,13 +1030,14 @@ fn acciones_de_pulsaciones(
     while indice < libres.len() {
         let actual = libres[indice];
         let corta = actual.distancia() < crate::model::DRAG_THRESHOLD_PX;
-        if corta
+        // Un clic es pulsar y soltar sin moverse y en menos de `clic_max_ms`.
+        let es_clic = corta && actual.duracion() < umbrales.clic_max_ms;
+        if es_clic
             && let Some(siguiente) = libres.get(indice + 1)
             && siguiente.boton == actual.boton
-            && siguiente
-                .inicio
-                .saturating_sub(actual.fin)
-                <= umbrales.doble_clic_ms
+            && siguiente.distancia() < crate::model::DRAG_THRESHOLD_PX
+            && siguiente.duracion() < umbrales.clic_max_ms
+            && siguiente.inicio.saturating_sub(actual.fin) <= umbrales.doble_clic_ms
             && (siguiente.x0 - actual.x0).hypot(siguiente.y0 - actual.y0)
                 <= umbrales.doble_clic_distancia_px
         {
@@ -962,6 +1054,7 @@ fn acciones_de_pulsaciones(
                 orientacion: None,
                 pantalla: None,
                 recorte: None,
+                repeticiones: 1,
                 confianza: 0.95,
                 pistas: Pistas {
                     puntos: 2,
@@ -970,7 +1063,7 @@ fn acciones_de_pulsaciones(
                     reversiones_x: 0,
                     reversiones_y: 0,
                     vueltas: 0.0,
-                    cobertura_perimetro: 0.0,
+                    consistencia_giro: 0.0,
                     cierre_relativo: 0.0,
                 },
             });
@@ -978,7 +1071,9 @@ fn acciones_de_pulsaciones(
             continue;
         }
 
-        let tipo = if corta {
+        // Toda pulsación es clic o arrastre: mantener el botón sin moverse
+        // también es arrastre (no hay un tipo propio para la pulsación larga).
+        let tipo = if es_clic {
             TipoAccion::Clic
         } else {
             TipoAccion::Arrastre
@@ -1000,7 +1095,8 @@ fn acciones_de_pulsaciones(
             orientacion: None,
             pantalla: None,
             recorte: None,
-            confianza: if corta { 0.9 } else { 0.85 },
+            repeticiones: 1,
+            confianza: if es_clic { 0.9 } else { 0.85 },
             pistas: Pistas {
                 puntos: 2,
                 duracion_ms: actual.fin.saturating_sub(actual.inicio),
@@ -1008,7 +1104,7 @@ fn acciones_de_pulsaciones(
                 reversiones_x: 0,
                 reversiones_y: 0,
                 vueltas: 0.0,
-                cobertura_perimetro: 0.0,
+                consistencia_giro: 0.0,
                 cierre_relativo: 0.0,
             },
         });
@@ -1024,12 +1120,11 @@ fn acciones_de_pulsaciones(
 pub fn escribir(
     sesion_json: &Path,
     eventos: &[RecordedEvent],
-    duracion_ms: u64,
     offset_video_ms: u64,
 ) -> Result<(PathBuf, usize), String> {
     let umbrales = Umbrales::default();
     let pantallas = pantallas_actuales();
-    let mut acciones = detectar(eventos, duracion_ms, &pantallas, &umbrales);
+    let mut acciones = detectar(eventos, &pantallas, &umbrales);
     for aviso in recortar_acciones(sesion_json, &mut acciones, &pantallas, offset_video_ms) {
         eprintln!("Aviso: miniatura: {aviso}");
     }
@@ -1258,8 +1353,6 @@ struct Documento<'a> {
 #[derive(Deserialize)]
 struct SesionLeida {
     #[serde(default)]
-    duration_ms: u64,
-    #[serde(default)]
     events: Vec<EventoLeido>,
     #[serde(default)]
     video: Option<VideoLeido>,
@@ -1284,10 +1377,7 @@ impl SesionLeida {
     }
 
     fn huella(&self) -> Huella {
-        let mut huella = Huella {
-            fin_ms: self.duration_ms,
-            ..Huella::default()
-        };
+        let mut huella = Huella::default();
         let mut pulsados: Vec<(String, u64, f64, f64)> = Vec::new();
         for evento in &self.events {
             match evento {
@@ -1394,8 +1484,8 @@ mod pruebas {
         ]
     }
 
-    fn analizar(eventos: &[RecordedEvent], duracion_ms: u64) -> Vec<Accion> {
-        detectar(eventos, duracion_ms, &[], &Umbrales::default())
+    fn analizar(eventos: &[RecordedEvent]) -> Vec<Accion> {
+        detectar(eventos, &[], &Umbrales::default())
     }
 
     /// Dos vueltas de circunferencia de 120 px de radio, en sentido horario.
@@ -1437,34 +1527,9 @@ mod pruebas {
         eventos
     }
 
-    /// Rectángulo dibujado: 200x120 recorriendo los cuatro lados.
-    fn recuadro(t0: u64) -> Vec<RecordedEvent> {
-        let esquinas = [
-            (100.0, 100.0),
-            (300.0, 100.0),
-            (300.0, 220.0),
-            (100.0, 220.0),
-            (100.0, 100.0),
-        ];
-        let mut eventos = Vec::new();
-        let mut t = t0;
-        for lado in esquinas.windows(2) {
-            for paso in 0..=20 {
-                let fraccion = paso as f64 / 20.0;
-                eventos.push(movimiento(
-                    t,
-                    lado[0].0 + (lado[1].0 - lado[0].0) * fraccion,
-                    lado[0].1 + (lado[1].1 - lado[0].1) * fraccion,
-                ));
-                t += 16;
-            }
-        }
-        eventos
-    }
-
     #[test]
     fn un_circulo_con_dos_vueltas_se_reconoce() {
-        let acciones = analizar(&circulo(0, 2.0), 4000);
+        let acciones = analizar(&circulo(0, 2.0));
         assert_eq!(acciones.len(), 1, "acciones: {acciones:#?}");
         assert_eq!(acciones[0].tipo, TipoAccion::Circulo);
         assert!(acciones[0].pistas.vueltas >= 1.8, "vueltas: {acciones:#?}");
@@ -1473,11 +1538,157 @@ mod pruebas {
 
     #[test]
     fn un_zigzag_horizontal_se_reconoce_como_subrayado() {
-        let acciones = analizar(&zigzag_horizontal(0), 1000);
+        let acciones = analizar(&zigzag_horizontal(0));
         assert_eq!(acciones.len(), 1, "acciones: {acciones:#?}");
         assert_eq!(acciones[0].tipo, TipoAccion::Zigzag);
         assert_eq!(acciones[0].orientacion, Some(Orientacion::Horizontal));
         assert!(acciones[0].pistas.reversiones_x >= 3, "{acciones:#?}");
+    }
+
+    /// Vaivén plano que toca todo el borde de su propia caja: las pasadas de ida
+    /// y vuelta cubren los lados largos y los extremos cubren los cortos, que
+    /// caben en la tolerancia del perímetro. Es un vaivén, no un círculo.
+    fn zigzag_plano_con_borde_cubierto(t0: u64) -> Vec<RecordedEvent> {
+        let mut eventos = Vec::new();
+        let mut t = t0;
+        for (pasada, nivel) in [(0, 400.0), (1, 400.0), (2, 400.0), (3, 434.0), (4, 434.0)] {
+            let (desde, hasta) = if pasada % 2 == 0 {
+                (200.0, 640.0)
+            } else {
+                (640.0, 200.0)
+            };
+            for paso in 0..=22 {
+                let fraccion = f64::from(paso) / 22.0;
+                eventos.push(movimiento(t, desde + (hasta - desde) * fraccion, nivel));
+                t += 8;
+            }
+        }
+        eventos
+    }
+
+    #[test]
+    fn un_vaiven_plano_es_un_zigzag_horizontal() {
+        let umbrales = Umbrales::default();
+        let acciones = analizar(&zigzag_plano_con_borde_cubierto(0));
+        assert_eq!(acciones.len(), 1, "acciones: {acciones:#?}");
+        assert_eq!(acciones[0].tipo, TipoAccion::Zigzag, "{acciones:#?}");
+        assert_eq!(acciones[0].orientacion, Some(Orientacion::Horizontal));
+        assert!(acciones[0].pistas.reversiones_x >= umbrales.reversiones_zigzag);
+    }
+
+    /// Circulitos pequeños (~90 px de diámetro) dibujados uno detrás de otro, con
+    /// el centro desplazándose un poco en cada vuelta: la caja del trazo completo
+    /// sale alargada aunque cada vuelta sea un círculo.
+    fn circulitos(t0: u64, separacion: f64, vueltas: u32) -> Vec<RecordedEvent> {
+        let mut eventos = Vec::new();
+        let mut t = t0;
+        for indice in 0..vueltas {
+            let centro_x = 300.0 + f64::from(indice) * separacion;
+            for paso in 0..=30 {
+                let angulo = (f64::from(paso) / 30.0) * TAU;
+                eventos.push(movimiento(
+                    t,
+                    centro_x + 45.0 * angulo.cos(),
+                    400.0 + 45.0 * angulo.sin(),
+                ));
+                t += 16;
+            }
+        }
+        eventos
+    }
+
+    #[test]
+    fn un_circulo_repasado_en_el_mismo_sitio_es_una_accion_con_repeticiones() {
+        let acciones = analizar(&circulitos(0, 10.0, 4));
+        assert_eq!(acciones.len(), 1, "acciones: {acciones:#?}");
+        assert_eq!(acciones[0].tipo, TipoAccion::Circulo);
+        assert_eq!(acciones[0].repeticiones, 4, "acciones: {acciones:#?}");
+        // La región es la de un circulito, no la del trazo entero.
+        assert!(acciones[0].region.ancho < 190.0, "acciones: {acciones:#?}");
+    }
+
+    #[test]
+    fn dos_circulos_en_sitios_o_tamanos_distintos_no_se_fusionan() {
+        let uno = Region {
+            x: 100.0,
+            y: 100.0,
+            ancho: 90.0,
+            alto: 90.0,
+        };
+        let al_lado = Region {
+            x: 120.0,
+            y: 100.0,
+            ancho: 90.0,
+            alto: 90.0,
+        };
+        let lejos = Region {
+            x: 400.0,
+            y: 100.0,
+            ancho: 90.0,
+            alto: 90.0,
+        };
+        let enorme = Region {
+            x: 110.0,
+            y: 100.0,
+            ancho: 300.0,
+            alto: 300.0,
+        };
+        // Dos círculos que se solapan son el mismo sitio aunque el centro se
+        // haya desplazado más de un radio (repasar a mano no es exacto).
+        let solapado = Region {
+            x: 100.0,
+            y: 220.0,
+            ancho: 200.0,
+            alto: 200.0,
+        };
+        let sin_tocar = Region {
+            x: 100.0,
+            y: 340.0,
+            ancho: 200.0,
+            alto: 200.0,
+        };
+        let grande = Region {
+            x: 0.0,
+            y: 0.0,
+            ancho: 200.0,
+            alto: 200.0,
+        };
+        let grande_solapado = Region {
+            x: 0.0,
+            y: 120.0,
+            ancho: 200.0,
+            alto: 200.0,
+        };
+        assert!(misma_zona(&uno, &al_lado));
+        assert!(!misma_zona(&uno, &lejos));
+        assert!(!misma_zona(&uno, &enorme));
+        assert!(misma_zona(&grande, &grande_solapado));
+        assert!(!misma_zona(&grande, &sin_tocar));
+        // Caso real: dos círculos repasados que solo se rozan (179,7 px de
+        // separación de centros con 179,5 px de suma de radios).
+        let primero = Region {
+            x: -2186.91,
+            y: 725.25,
+            ancho: 205.75,
+            alto: 197.07,
+        };
+        let segundo = Region {
+            x: -2056.71,
+            y: 879.66,
+            ancho: 178.17,
+            alto: 162.03,
+        };
+        assert!(misma_zona(&primero, &segundo));
+        // El repaso puede irse desplazando, pero no hasta otro sitio: la zona
+        // acumulada no puede pasar del triple de una vuelta.
+        let lejos_de_verdad = Region {
+            x: 700.0,
+            y: 0.0,
+            ancho: 200.0,
+            alto: 200.0,
+        };
+        assert!(extension_razonable(&grande, &grande_solapado));
+        assert!(!extension_razonable(&grande, &lejos_de_verdad));
     }
 
     /// Vaivén realista: cinco pasadas largas mientras la mano se desvía poco a
@@ -1511,7 +1722,7 @@ mod pruebas {
 
     #[test]
     fn un_zigzag_horizontal_ancho_se_reconoce() {
-        let acciones = analizar(&zigzag_ancho(0, false), 2000);
+        let acciones = analizar(&zigzag_ancho(0, false));
         assert_eq!(acciones.len(), 1, "acciones: {acciones:#?}");
         assert_eq!(acciones[0].tipo, TipoAccion::Zigzag);
         assert_eq!(acciones[0].orientacion, Some(Orientacion::Horizontal));
@@ -1520,7 +1731,7 @@ mod pruebas {
 
     #[test]
     fn un_zigzag_vertical_ancho_se_reconoce() {
-        let acciones = analizar(&zigzag_ancho(0, true), 2000);
+        let acciones = analizar(&zigzag_ancho(0, true));
         assert_eq!(acciones.len(), 1, "acciones: {acciones:#?}");
         assert_eq!(acciones[0].tipo, TipoAccion::Zigzag);
         assert_eq!(acciones[0].orientacion, Some(Orientacion::Vertical));
@@ -1528,7 +1739,7 @@ mod pruebas {
     }
 
     #[test]
-    fn un_vaiven_en_diagonal_es_zigzag_diagonal() {
+    fn un_vaiven_en_diagonal_se_resuelve_por_su_eje_dominante() {
         // Vaivén sobre una diagonal: oscilan los dos ejes a la vez.
         let mut eventos = Vec::new();
         let mut t = 0;
@@ -1545,18 +1756,17 @@ mod pruebas {
                 t += 16;
             }
         }
-        let acciones = analizar(&eventos, 1500);
+        let acciones = analizar(&eventos);
         assert_eq!(acciones.len(), 1, "acciones: {acciones:#?}");
         assert_eq!(acciones[0].tipo, TipoAccion::Zigzag);
-        assert_eq!(acciones[0].orientacion, Some(Orientacion::Diagonal));
-    }
-
-    #[test]
-    fn un_recuadro_dibujado_no_es_un_zigzag_ni_un_arrastre() {
-        let acciones = analizar(&recuadro(0), 2000);
-        assert_eq!(acciones.len(), 1, "acciones: {acciones:#?}");
-        assert_eq!(acciones[0].tipo, TipoAccion::Recuadro);
-        assert!(acciones[0].pistas.cobertura_perimetro >= 0.6, "{acciones:#?}");
+        // Sin orientación «diagonal»: se resuelve por el eje dominante.
+        assert!(
+            matches!(
+                acciones[0].orientacion,
+                Some(Orientacion::Horizontal | Orientacion::Vertical)
+            ),
+            "acciones: {acciones:#?}"
+        );
     }
 
     #[test]
@@ -1564,11 +1774,11 @@ mod pruebas {
         let eventos: Vec<RecordedEvent> = (0..=20)
             .map(|paso| movimiento(paso * 16, 100.0 + paso as f64 * 20.0, 300.0))
             .collect();
-        assert!(analizar(&eventos, 400).is_empty());
+        assert!(analizar(&eventos).is_empty());
     }
 
     #[test]
-    fn un_arrastre_en_diagonal_es_arrastre_y_no_recuadro() {
+    fn un_arrastre_en_diagonal_es_arrastre() {
         let mut eventos = vec![RecordedEvent::MouseDown {
             timestamp_ms: 0,
             x: 100.0,
@@ -1585,30 +1795,63 @@ mod pruebas {
             button: MouseButton::Left,
             gesture: Gesture::Drag,
         });
-        let acciones = analizar(&eventos, 1000);
+        let acciones = analizar(&eventos);
         assert_eq!(acciones.len(), 1, "acciones: {acciones:#?}");
         assert_eq!(acciones[0].tipo, TipoAccion::Arrastre);
         assert_eq!(acciones[0].boton.as_deref(), Some("left"));
     }
 
     #[test]
-    fn el_puntero_quieto_un_rato_deja_un_quieto() {
-        let mut eventos: Vec<RecordedEvent> = (0..=5)
-            .map(|indice| movimiento(indice * 250, 640.0, 480.0))
-            .collect();
-        eventos.push(movimiento(1500, 900.0, 700.0));
-        let acciones = analizar(&eventos, 2000);
-        let quietos: Vec<&Accion> = acciones
-            .iter()
-            .filter(|accion| accion.tipo == TipoAccion::Quieto)
-            .collect();
-        assert_eq!(quietos.len(), 1, "acciones: {acciones:#?}");
-        assert!(quietos[0].duracion_ms >= 1000, "{acciones:#?}");
+    fn una_pulsacion_larga_sin_moverse_es_arrastre() {
+        let eventos = [
+            RecordedEvent::MouseDown {
+                timestamp_ms: 1000,
+                x: 200.0,
+                y: 200.0,
+                button: MouseButton::Left,
+            },
+            RecordedEvent::MouseUp {
+                timestamp_ms: 1600,
+                x: 200.0,
+                y: 200.0,
+                button: MouseButton::Left,
+                gesture: Gesture::Click,
+            },
+        ];
+        let acciones = analizar(&eventos);
+        assert_eq!(acciones.len(), 1, "acciones: {acciones:#?}");
+        assert_eq!(acciones[0].tipo, TipoAccion::Arrastre);
+        assert_eq!(acciones[0].boton.as_deref(), Some("left"));
+        // Sin recorrido, la región es la del punto pulsado.
+        assert_eq!(acciones[0].region.ancho, 96.0, "acciones: {acciones:#?}");
+    }
+
+    #[test]
+    fn una_pulsacion_justo_bajo_el_tope_sigue_siendo_clic() {
+        let umbrales = Umbrales::default();
+        let eventos = [
+            RecordedEvent::MouseDown {
+                timestamp_ms: 1000,
+                x: 200.0,
+                y: 200.0,
+                button: MouseButton::Left,
+            },
+            RecordedEvent::MouseUp {
+                timestamp_ms: 1000 + umbrales.clic_max_ms - 10,
+                x: 200.0,
+                y: 200.0,
+                button: MouseButton::Left,
+                gesture: Gesture::Click,
+            },
+        ];
+        let acciones = analizar(&eventos);
+        assert_eq!(acciones.len(), 1, "acciones: {acciones:#?}");
+        assert_eq!(acciones[0].tipo, TipoAccion::Clic);
     }
 
     #[test]
     fn un_clic_suelto_es_clic() {
-        let acciones = analizar(&pulsacion(1000, 200.0, 200.0), 2000);
+        let acciones = analizar(&pulsacion(1000, 200.0, 200.0));
         assert_eq!(acciones.len(), 1, "acciones: {acciones:#?}");
         assert_eq!(acciones[0].tipo, TipoAccion::Clic);
         assert_eq!(acciones[0].boton.as_deref(), Some("left"));
@@ -1618,7 +1861,7 @@ mod pruebas {
     fn dos_clics_seguidos_son_un_doble_clic() {
         let mut eventos = pulsacion(1000, 200.0, 200.0).to_vec();
         eventos.extend(pulsacion(1200, 201.0, 200.0));
-        let acciones = analizar(&eventos, 3000);
+        let acciones = analizar(&eventos);
         assert_eq!(acciones.len(), 1, "acciones: {acciones:#?}");
         assert_eq!(acciones[0].tipo, TipoAccion::DobleClic);
     }
@@ -1627,7 +1870,7 @@ mod pruebas {
     fn las_acciones_salen_ordenadas_y_con_id_correlativo() {
         let mut eventos = pulsacion(2000, 200.0, 200.0).to_vec();
         eventos.extend(circulo(0, 2.0));
-        let acciones = analizar(&eventos, 4000);
+        let acciones = analizar(&eventos);
         assert_eq!(acciones.len(), 2, "acciones: {acciones:#?}");
         assert!(acciones[0].inicio_ms < acciones[1].inicio_ms);
         assert_eq!(acciones[0].id, 1);

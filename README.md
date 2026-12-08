@@ -1,7 +1,9 @@
 # registrador_eventos
 
 Grabador global de ratón y teclado, sincronizado con un reloj monotónico común
-(`std::time::Instant`) y con salida JSON.
+(`std::time::Instant`) y con salida JSON. Funciona en Linux (Wayland y X11),
+Windows y macOS con el mismo código: lo que cambia por plataforma es el backend
+de captura, no el formato ni el análisis de gestos.
 
 ## Por qué la primera versión no grababa nada
 
@@ -23,7 +25,9 @@ La selección actual es:
 | Windows | rdev (hooks Win32) |
 | macOS | rdev (CGEventTap) + sondeo durante arrastre |
 
-## Requisitos en Linux
+## Requisitos
+
+### Linux
 
 El usuario debe poder leer `/dev/input/event*`:
 
@@ -68,6 +72,18 @@ intenta devolver el JSON al usuario real.
   en `environment` (`monitor: …`, `área_captura: …`).
 - `F10` lo captura libinput; `Ctrl+C` lo captura el manejador de señales.
 
+### Windows y macOS
+
+En Windows no hay que instalar nada para capturar la entrada: se usan los hooks
+de Win32. En macOS el sistema exige conceder permiso de **Accesibilidad** al
+binario (o a la terminal que lo lanza); sin él no llega ningún evento.
+
+Fuera de la captura de entrada, el vídeo del MP4 lo graba `ffmpeg` (`gdigrab` en
+Windows, `avfoundation` en macOS, `x11grab` o el portal en Linux) y la
+transcripción necesita `whisper-cli` con un modelo ggml. Sin `ffmpeg` no hay
+MP4, miniaturas ni recortes; sin `whisper-cli` no hay transcripción. El JSON de
+eventos y los gestos funcionan igual en los tres sistemas.
+
 ## Uso
 
 ```bash
@@ -94,26 +110,53 @@ También hay ventana gráfica:
 cargo run --release -- --gui
 ```
 
+Para no escribir comandos distintos en cada sistema hay dos lanzadores:
+`./run.sh` (Linux y macOS) y `run.bat` (Windows). Hacen `cargo build --release` y
+arrancan: si nada ha cambiado, cargo no recompila y el arranque tarda décimas de
+segundo. Sin argumentos abren la ventana; con argumentos los pasan tal cual
+(`./run.sh --analizar output/3`).
+
+```bash
+chmod +x run.sh   # una sola vez en Linux/macOS
+```
+
 Sin argumentos, el modo se elige solo: lanzado desde una terminal arranca en
 modo texto; con doble clic abre la ventana (`--gui` y `--cli` lo fuerzan).
 
-## Ventana gráfica y doble clic
+## Ventana gráfica
 
-`registrador-eventos.desktop` abre la ventana desde el Escritorio o el menú de
-aplicaciones:
+En la ventana se inicia y detiene la grabación con botones, se ven la duración,
+el contador y los últimos eventos, y se abre la carpeta del JSON al guardar.
+Cerrar la ventana durante la grabación guarda la sesión automáticamente (F10
+guarda y cierra el programa entero).
 
-```bash
-cp registrador-eventos.desktop ~/Desktop/
-chmod +x ~/Desktop/registrador-eventos.desktop
-cp registrador-eventos.desktop ~/.local/share/applications/
+Se abre con `./run.sh` (o `run.bat`) sin argumentos, o con `--gui`. Si quieres un
+acceso directo en Linux, crea un `.desktop` con estas dos líneas apuntando a tu
+copia del repo:
+
+```ini
+Exec=./run.sh
+Path=/ruta/a/MouseLearner
 ```
 
-La primera vez, Plasma preguntará si confías en el lanzador: acepta. En la
-ventana se inicia y detiene la grabación con botones, se ven la duración, el
-contador y los últimos eventos, y se abre la carpeta del JSON al guardar.
-Cerrar la ventana durante la grabación guarda la sesión automáticamente (F10
-guarda y cierra el programa entero). El `Exec` apunta a
-`target/release/registrador_eventos`: si ejecutas `cargo clean`, recompila.
+## Paquete portable
+
+`scripts/make-portable.sh` arma en `dist/` una carpeta autocontenida (y su ZIP)
+con el ejecutable compilado más los binarios externos: `ffmpeg`/`ffprobe`,
+`whisper-cli` y el modelo `ggml-base.bin`:
+
+```bash
+./scripts/make-portable.sh              # detecta linux/windows/macos
+./scripts/make-portable.sh windows      # fuerza la plataforma
+SIN_MODELO=1 ./scripts/make-portable.sh # sin el modelo (~150 MB)
+```
+
+El resultado es `dist/registrador-eventos-<plataforma>-<fecha>/` con el binario
+en la raíz y las dependencias en `bin/` y `models/`: el programa las busca a su
+lado, así que el paquete se copia a otra máquina y funciona sin instalar nada.
+En Windows, el propio script delega las descargas en
+`scripts/get-deps.ps1` (necesita PowerShell). `dist/` está ignorado por git y
+el ZIP no se versiona.
 
 ## Formato
 
@@ -148,38 +191,61 @@ El archivo incluye metadatos de entorno y eventos normalizados:
 
 Junto al JSON de la sesión se escribe `acciones_detectadas.json` con los gestos
 que se reconocen sobre el recorrido del ratón. Son hechos geométricos, no
-intenciones: un «recuadro» puede ser seleccionar una zona o arrastrar un
-archivo, y un «clic» puede pulsar un botón o señalar un texto.
+intenciones: un «círculo» puede ser rodear una zona o girar sobre un mapa, y un
+«clic» puede pulsar un botón o señalar un texto.
 
 ```json
 {
   "version": 1,
   "sesion": "session_events.json",
-  "umbrales": { "pausa_ms": 500, "quieto_ms": 300, "vueltas_circulo": 0.9, "…": 0 },
+  "umbrales": { "pausa_ms": 300, "clic_max_ms": 500, "vueltas_circulo": 0.9,
+                "giro_consistente": 0.75, "circulo_cierre": 0.25,
+                "circulo_duracion_ms": 800, "…": 0 },
   "pantallas": [{ "nombre": "DP-1", "x": 0.0, "y": 0.0, "ancho": 2560.0, "alto": 1440.0 }],
   "acciones": [
     { "id": 1, "tipo": "circulo", "inicio_ms": 0, "fin_ms": 2880, "duracion_ms": 2880,
       "region": { "x": 868.02, "y": 568.07, "ancho": 263.98, "alto": 263.86 },
       "pantalla": "DP-1", "confianza": 0.95,
-      "pistas": { "puntos": 181, "recorrido_px": 1510.4, "reversiones_x": 4, "reversiones_y": 4,
-                  "vueltas": 2.0, "cobertura_perimetro": 0.31, "cierre_relativo": 0.02 } }
+      "pistas": { "puntos": 181, "duracion_ms": 2880, "recorrido_px": 1510.4,
+                  "reversiones_x": 4, "reversiones_y": 4, "vueltas": 2.0,
+                  "consistencia_giro": 0.98, "cierre_relativo": 0.02 },
+      "recorte": "acciones/1.png", "repeticiones": 3 }
   ]
 }
 ```
 
-Tipos: `circulo` (caja cuadrada, radio estable y trazo cerrado), `recuadro`
-(perímetro dibujado), `zigzag` (ir y volver: `orientacion` `horizontal`,
-`vertical` o `diagonal` según qué eje oscila), `quieto` (puntero parado ≥300
-ms, sin pulsar nada), `clic`, `doble_clic` y `arrastre`. Lo que no encaja en ninguna forma no se
-emite: es preferible no inventar acciones.
+Cada acción apunta a su `recorte`: una miniatura PNG del instante en que empieza,
+recortada del MP4 de la sesión (con un margen del 15 % del lado menor para que el
+objeto señalado se vea entero) y guardada en `acciones/<id>.png`. Sin MP4 o sin
+`ffmpeg` el campo no aparece y el resto del fichero es igual.
+
+Tipos: `circulo` (vuelta completa con radio estable, giro siempre en el mismo
+sentido, trazo que se cierra y más de 800 ms de duración; si el trazo encadena
+varios circulitos, sale una acción por vuelta, cada una con su región), `zigzag`
+(ir y volver: `orientacion` `horizontal` o `vertical`, la del eje que más
+vaivenea), `clic` (pulsar y soltar sin moverse en menos de 500 ms), `doble_clic`
+y `arrastre`: toda pulsación acaba en clic, doble clic o arrastre, y mantener el
+botón pulsado sin moverse cuenta como arrastre. Lo que no encaja en ninguna
+forma no se emite: es preferible no inventar acciones.
+
+Repasar el mismo círculo no son acciones distintas: los círculos seguidos cuyas
+regiones **se solapan** (o se rozan, con un 15 % de margen) y son de tamaño
+parecido se fusionan en una sola acción con `"repeticiones": n`, que solo aparece
+cuando hay repetición. Cada vuelta se compara con la anterior, así que un repaso
+que se va desplazando poco a poco sigue contando como el mismo gesto, pero la
+zona acumulada no puede pasar del triple de una vuelta: más allá es otro sitio y
+sale otra acción. La `region` de una acción fusionada es la unión de sus vueltas.
 
 El vaivén se mide contando reversiones en cada eje de la caja (`reversiones_x`,
 `reversiones_y`), con una amplitud que crece con el tamaño del gesto (12 px o el
 10 % del eje) para que el temblor del pulso no cuente. Un trazo se cierra tras
-300 ms sin movimiento: es lo que separa un gesto del siguiente. Los
-`umbrales` van dentro del fichero para que el resultado sea reproducible, y
-`--analizar` recalcula el fichero sobre una sesión ya grabada sin volver a
-grabar:
+300 ms sin movimiento: es lo que separa un gesto del siguiente.
+
+En los círculos, `pistas.vueltas` es el giro acumulado y `consistencia_giro` la
+fracción de ese giro que va en el mismo sentido: un vaivén puede sumar una vuelta
+girando a favor y en contra, y ahí la consistencia baja. Los `umbrales` van
+dentro del fichero para que el resultado sea reproducible, y `--analizar`
+recalcula el fichero sobre una sesión ya grabada sin volver a grabar:
 
 ```bash
 ./target/release/registrador_eventos --analizar output/3
@@ -197,6 +263,13 @@ Si `events` está vacío:
 
 ## Límites conocidos
 
+- El layout de pantallas se detecta solo en Linux (`kscreen-doctor`/`xrandr`). En
+  Windows y macOS `pantallas` va vacío y los recortes suponen que el vídeo empieza
+  en (0, 0): con monitores en coordenadas negativas la miniatura sale desplazada.
+- macOS no permite capturar el audio del sistema (solo el micro); en Windows hace
+  falta activar «Mezcla estéreo» o instalar un dispositivo de captura virtual.
+- En macOS el vídeo se toma de la pantalla principal (`avfoundation`, entrada 0);
+  los monitores secundarios no entran en el MP4.
 - `rdev` 0.5.3 en macOS no reporta el botón central; izquierdo y derecho sí.
 - El log contiene teclas pulsadas; puede incluir datos sensibles. No escribas
   contraseñas durante la grabación.

@@ -12,7 +12,8 @@
 //! | macOS | `-f avfoundation` (`:0`, audio por defecto) | `ffmpeg` + permiso de micrófono |
 //!
 //! Además, en paralelo, se graba el audio del PC (monitor del sink; en Windows
-//! el bucle virtual-audio-capturer; macOS no lo permite) directamente a
+//! el dispositivo de bucle DirectShow: «Mezcla estéreo» o
+//! virtual-audio-capturer; macOS no lo permite) directamente a
 //! `audio-pc.mp3` (libmp3lame, 192 kbps) con otro proceso de ffmpeg.
 //!
 //! Flujo: durante la sesión ffmpeg escribe `audio-micro.wav` (16 kHz mono, el
@@ -92,10 +93,10 @@ impl FuenteMicro {
     pub(crate) fn detectar() -> Option<FuenteMicro> {
         match target_os() {
             TargetOs::Linux => crate::video::pulse_default_source().map(FuenteMicro::Pulse),
-            TargetOs::Windows => crate::video::dshow_audio_devices()
-                .into_iter()
-                .find(|nombre| !nombre.eq_ignore_ascii_case("virtual-audio-capturer"))
-                .map(FuenteMicro::DShow),
+            TargetOs::Windows => {
+                crate::video::dshow_microphone(&crate::video::dshow_audio_devices())
+                    .map(FuenteMicro::DShow)
+            }
             TargetOs::Macos => Some(FuenteMicro::AvFoundation),
         }
     }
@@ -139,10 +140,10 @@ impl FuenteAudioPc {
     pub(crate) fn detectar() -> Option<FuenteAudioPc> {
         match target_os() {
             TargetOs::Linux => crate::video::pulse_monitor_source().map(FuenteAudioPc::Pulse),
-            TargetOs::Windows => crate::video::dshow_audio_devices()
-                .into_iter()
-                .find(|nombre| nombre.eq_ignore_ascii_case("virtual-audio-capturer"))
-                .map(FuenteAudioPc::DShow),
+            TargetOs::Windows => {
+                crate::video::dshow_loopback(&crate::video::dshow_audio_devices())
+                    .map(FuenteAudioPc::DShow)
+            }
             // macOS no permite capturar el audio del sistema por medios públicos.
             TargetOs::Macos => None,
         }
@@ -276,8 +277,7 @@ impl Transcriptor {
             )
         } else if g.bin.is_none() {
             Some(
-                "whisper.cpp no está instalado (Arch: `sudo pacman -S whisper-cpp`; \
-                 en otros sistemas compila whisper.cpp y apunta REGISTRADOR_WHISPER_BIN al binario)"
+                "whisper.cpp no encontrado: pon whisper-cli junto al ejecutable (o en bin/), o instálalo (Arch: `sudo pacman -S whisper-cpp`; otros: compila whisper.cpp y apunta REGISTRADOR_WHISPER_BIN al binario)"
                     .to_owned(),
             )
         } else if g.modelo.is_none() {
@@ -298,7 +298,7 @@ impl Transcriptor {
         } else if g.fuente_pc.is_none() {
             Some(match target_os() {
                 TargetOs::Macos => "macOS no permite capturar el audio del sistema".to_owned(),
-                TargetOs::Windows => "sin el filtro DirectShow virtual-audio-capturer".to_owned(),
+                TargetOs::Windows => crate::video::AYUDA_BUCLE_WINDOWS.to_owned(),
                 TargetOs::Linux => "pactl no está disponible".to_owned(),
             })
         } else {
@@ -675,26 +675,9 @@ fn cola_texto(texto: &str) -> String {
         .to_owned()
 }
 
-/// Ruta del binario whisper-cli: env override o PATH (con .exe en Windows).
+/// Ruta del binario whisper-cli: junto al ejecutable, en PATH, o env override.
 fn locate_binario() -> Option<PathBuf> {
-    if let Some(ruta) = std::env::var_os("REGISTRADOR_WHISPER_BIN") {
-        let ruta = PathBuf::from(ruta);
-        if ruta.is_file() {
-            return Some(ruta);
-        }
-    }
-    let paths = std::env::var_os("PATH")?;
-    let nombres: &[&str] = if cfg!(target_os = "windows") {
-        &[BINARIO_WHISPER, "whisper-cli.exe"]
-    } else {
-        &[BINARIO_WHISPER]
-    };
-    std::env::split_paths(&paths).find_map(|dir| {
-        nombres
-            .iter()
-            .map(|nombre| dir.join(nombre))
-            .find(|candidato| candidato.is_file())
-    })
+    crate::video::locate_binary(BINARIO_WHISPER, "REGISTRADOR_WHISPER_BIN")
 }
 
 /// Versión de whisper-cli: de «whisper.cpp version: 1.9.5-dev» queda «1.9.5-dev».
@@ -714,8 +697,24 @@ fn buscar_modelo(idioma: &str) -> Option<PathBuf> {
             return Some(ruta);
         }
     }
+    // Junto al ejecutable (paquete portable): raíz, models/, modelos/.
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(carpeta) = exe.parent()
+    {
+        for sub in ["", "models", "modelos"] {
+            let dir = if sub.is_empty() { carpeta.to_path_buf() } else { carpeta.join(sub) };
+            if let Some(modelo) = buscar_en_carpeta(&dir, idioma) {
+                return Some(modelo);
+            }
+        }
+    }
+    // ~/.cache/whisper (instalación normal).
     let carpeta = home()?.join(".cache").join("whisper");
-    let nombres: Vec<String> = std::fs::read_dir(&carpeta)
+    buscar_en_carpeta(&carpeta, idioma)
+}
+
+fn buscar_en_carpeta(carpeta: &Path, idioma: &str) -> Option<PathBuf> {
+    let nombres: Vec<String> = std::fs::read_dir(carpeta)
         .ok()?
         .flatten()
         .filter(|entrada| entrada.path().is_file())

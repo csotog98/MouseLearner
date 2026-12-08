@@ -1,0 +1,120 @@
+    {
+      "id": 4,
+      "tipo": "circulo",
+      "inicio_ms": 5658,
+      "fin_ms": 5899,
+      "duracion_ms": 241,
+      "region": {
+        "x": -1590.22,
+        "y": 1213.15,
+        "ancho": 147.59,
+        "alto": 125.96
+      },
+      "confianza": 0.77,
+      "pistas": {
+        "puntos": 10,
+        "duracion_ms": 241,
+        "recorrido_px": 336.0,
+        "reversiones_x": 1,
+        "reversiones_y": 1,
+        "vueltas": 1.0,
+        "cobertura_perimetro": 0.59,
+        "cierre_relativo": 0.47
+      }
+    },
+    {
+      "id": 5,
+      "tipo": "circulo",
+      "inicio_ms": 5904,
+      "fin_ms": 6127,
+      "duracion_ms": 223,
+      "region": {
+        "x": -1571.64,
+        "y": 1226.24,
+        "ancho": 154.84,
+        "alto": 144.69
+      },
+      "confianza": 0.78,
+      "pistas": {
+        "puntos": 11,
+        "duracion_ms": 223,
+        "recorrido_px": 352.0,
+        "reversiones_x": 2,
+        "reversiones_y": 1,
+        "vueltas": 1.0,
+        "cobertura_perimetro": 0.58,
+        "cierre_relativo": 0.79
+      }
+    },
+    {
+      "id": 6,
+      "tipo": "circulo",
+      "inicio_ms": 6131,
+      "fin_ms": 6363,
+      "duracion_ms": 232,
+      "region": {
+        "x": -1570.04,
+        "y": 1213.95,
+        "ancho": 141.92,
+        "alto": 133.04
+      },
+      "confianza": 0.81,
+      "pistas": {
+        "puntos": 12,
+        "duracion_ms": 232,
+        "recorrido_px": 384.0,
+        "reversiones_x": 2,
+        "reversiones_y": 1,
+        "vueltas": 1.0,
+        "cobertura_perimetro": 0.71,
+        "cierre_relativo": 0.91
+      }
+    },
+    {
+      "id": 7,
+      "tipo": "circulo",
+      "inicio_ms": 6367,
+      "fin_ms": 6575,
+      "duracion_ms": 208,
+      "region": {
+        "x": -1561.74,
+        "y": 1219.69,
+        "ancho": 160.35,
+        "alto": 129.02
+      },
+      "confianza": 0.83,
+      "pistas": {
+        "puntos": 11,
+        "duracion_ms": 208,
+        "recorrido_px": 352.0,
+        "reversiones_x": 2,
+        "reversiones_y": 1,
+        "vueltas": 1.0,
+        "cobertura_perimetro": 0.64,
+        "cierre_relativo": 0.6
+      }
+    },
+    {
+      "id": 8,
+      "tipo": "circulo",
+      "inicio_ms": 6579,
+      "fin_ms": 6787,
+      "duracion_ms": 208,
+      "region": {
+        "x": -1576.2,
+        "y": 1218.63,
+        "ancho": 157.15,
+        "alto": 120.49
+      },
+      "confianza": 0.79,
+      "pistas": {
+        "puntos": 10,
+        "duracion_ms": 208,
+        "recorrido_px": 368.0,
+        "reversiones_x": 2,
+        "reversiones_y": 1,
+        "vueltas": 1.0,
+        "cobertura_perimetro": 0.65,
+        "cierre_relativo": 0.31
+      }
+    },

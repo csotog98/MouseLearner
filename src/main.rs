@@ -20,7 +20,10 @@ mod linux_files;
 mod tests;
 
 use diagnostics::DisplayServer;
-use recorder::{Recorder, StopSignal, install_ctrlc_handler};
+use recorder::{Recorder, install_ctrlc_handler};
+/// La captura de Wayland es la única que usa su propia señal de parada.
+#[cfg(target_os = "linux")]
+use recorder::StopSignal;
 
 const HELP: &str = "\
 Registrador de eventos: graba ratón y teclado en session_events.json,
@@ -106,11 +109,16 @@ fn analizar(objetivo: &str) -> i32 {
                 let orientacion = match accion.orientacion {
                     Some(gestos::Orientacion::Horizontal) => " horizontal",
                     Some(gestos::Orientacion::Vertical) => " vertical",
-                    Some(gestos::Orientacion::Diagonal) => " diagonal",
                     None => "",
                 };
+                // Un gesto repasado en el mismo sitio es una acción repetida.
+                let repeticiones = if accion.repeticiones > 1 {
+                    format!(" x{}", accion.repeticiones)
+                } else {
+                    String::new()
+                };
                 println!(
-                    "  {:>3}. {:<9}{orientacion} {:>6.2} s → {:>6.2} s  región {}x{} en ({}, {})  confianza {:.2}",
+                    "  {:>3}. {}{repeticiones}{orientacion} {:>6.2} s → {:>6.2} s  región {}x{} en ({}, {})  confianza {:.2}",
                     accion.id,
                     accion.tipo.etiqueta(),
                     accion.inicio_ms as f64 / 1000.0,
@@ -162,10 +170,9 @@ fn prepare() -> Setup {
         "xrecord"
     };
 
-    let mut warnings = Vec::new();
-
     #[cfg(target_os = "linux")]
-    let readable_devices = {
+    let (readable_devices, warnings) = {
+        let mut warnings = Vec::new();
         environment.push(format!(
             "sesion_escritorio: {}",
             linux_backend::desktop_session()
@@ -185,10 +192,10 @@ fn prepare() -> Setup {
             environment.push(warning.clone());
             warnings.push(warning);
         }
-        Some(access.readable_devices)
+        (Some(access.readable_devices) as Option<usize>, warnings)
     };
     #[cfg(not(target_os = "linux"))]
-    let readable_devices: Option<usize> = None;
+    let (readable_devices, warnings): (Option<usize>, Vec<String>) = (None, Vec::new());
 
     let (monitor_lines, bounds) = detect_layout_lines();
     environment.extend(monitor_lines);

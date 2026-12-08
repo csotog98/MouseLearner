@@ -120,7 +120,6 @@ pub fn check_input_access() -> InputAccess {
 }
 
 /// Un monitor con su geometría en el escritorio virtual (Wayland multipantalla).
-#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq)]
 pub struct Monitor {
     pub nombre: String,
@@ -131,7 +130,7 @@ pub struct Monitor {
 }
 
 /// Layout de monitores: descripción de cada salida y área unión.
-#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Default)]
 pub struct MonitorLayout {
     pub monitors: Vec<String>,
     /// Mismas salidas con geometría, ordenadas de izquierda a derecha.
@@ -161,6 +160,13 @@ pub fn detect_monitor_layout() -> MonitorLayout {
         geometrias: Vec::new(),
         bounds: None,
     }
+}
+
+/// En plataformas distintas de Linux no se sondea el layout: el vídeo captura
+/// todo el escritorio de una vez y los gestos no conocen pantallas nombradas.
+#[cfg(not(target_os = "linux"))]
+pub fn detect_monitor_layout() -> MonitorLayout {
+    MonitorLayout::default()
 }
 
 #[cfg(target_os = "linux")]

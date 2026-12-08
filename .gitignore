@@ -1,5 +1,28 @@
-/target
-/session_events.json
+# Compilación de Rust
+/target/
+
+# Sesiones grabadas: una carpeta por sesión (JSON, MP4, audio, recortes, logs)
 /output/
+
+# Restos de la primera versión, cuando todo se escribía en la raíz
+/session_events.json
+/session_events.mp4
+/audio-micro.wav
+/audio-pc.mp3
+/transcripcion.json
+/acciones_detectadas.json
+/acciones/
+
+# Paquetes portables generados por scripts/make-portable.sh
+/dist/
+
+# Restos de pruebas locales
 /.cargo-home/
 /.probe/
+
+# Basura del sistema operativo
+.DS_Store
+.DS_Store?
+._*
+Thumbs.db
+desktop.ini

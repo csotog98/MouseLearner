@@ -26,8 +26,9 @@
 //!
 //! Audio: se mezcla el audio del sistema con el micrófono en una única pista
 //! AAC. El audio del sistema no es capturable en macOS (limitación del propio
-//! sistema) y en Windows requiere el filtro DirectShow «virtual-audio-capturer»
-//! si se quiere; el micrófono funciona siempre.
+//! sistema) y en Windows necesita un dispositivo de bucle de DirectShow: la
+//! «Mezcla estéreo» del driver de sonido o, si no está activada, el filtro
+//! virtual-audio-capturer; el micrófono funciona siempre.
 //!
 //! Sincronía vídeo↔eventos: el JSON lleva `video.start_offset_ms` (sesión
 //! transcurrida al lanzar el proceso) y, en Wayland con gpu-screen-recorder,
@@ -37,7 +38,7 @@
 //! Si el motor no está instalado, la sesión sigue grabándose solo con eventos
 //! y el motivo queda anotado en el JSON.
 
-use std::io::{BufRead, Write as _};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -105,6 +106,20 @@ enum BackendKind {
     Gsr,
     /// ffmpeg controlado por su stdin («q»).
     Ffmpeg,
+}
+
+impl BackendKind {
+    /// ¿Es gpu-screen-recorder? En plataformas sin GSR siempre falso.
+    fn is_gsr(self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            matches!(self, Self::Gsr)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
 }
 
 /// Sistemas operativos con estrategia propia; explícito para poder probar los
@@ -242,8 +257,7 @@ impl ScreenRecorder {
                  `sudo pacman -S gpu-screen-recorder`); ffmpeg solo puede grabar la pantalla en X11"
                     .to_owned()
             } else {
-                "no se encontró ffmpeg: instálalo (Windows: `winget install ffmpeg`, macOS: \
-                 `brew install ffmpeg`, Linux: gestor de paquetes de tu distribución)"
+                "no se encontró ffmpeg: pon ffmpeg.exe junto al ejecutable (o en una carpeta bin/ dentro), o instálalo (Windows: `winget install ffmpeg`, macOS: `brew install ffmpeg`, Linux: gestor de paquetes)"
                     .to_owned()
             });
         }
@@ -561,6 +575,8 @@ impl AudioPlan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FfmpegInputs {
     pub video: Vec<String>,
+    /// Entradas de audio extra: se emiten **antes** que la del vídeo para que
+    /// el dispositivo de sonido se abra primero (ver `ffmpeg_args`).
     pub audio: Vec<Vec<String>>,
     /// Mapas y filtro (`None` cuando no hay audio o va dentro del vídeo).
     pub mapping: Vec<String>,
@@ -655,17 +671,13 @@ fn ffmpeg_inputs(os: TargetOs, audio: AudioPlan, bounds: Option<(f64, f64, f64, 
         }
         (TargetOs::Windows, plan) => {
             let devices = dshow_audio_devices();
-            let loopback = devices
-                .iter()
-                .find(|device| device.eq_ignore_ascii_case("virtual-audio-capturer"));
-            let mic = devices.iter().find(|device| Some(device.as_str()) != loopback.map(String::as_str));
             if matches!(plan, AudioPlan::SystemAndMic | AudioPlan::System)
-                && let Some(loopback) = loopback
+                && let Some(bucle) = dshow_loopback(&devices)
             {
-                audio_inputs.push(vec!["-f".to_owned(), "dshow".to_owned(), "-i".to_owned(), format!("audio={loopback}")]);
+                audio_inputs.push(vec!["-f".to_owned(), "dshow".to_owned(), "-i".to_owned(), format!("audio={bucle}")]);
             }
             if matches!(plan, AudioPlan::SystemAndMic | AudioPlan::Mic)
-                && let Some(mic) = mic
+                && let Some(mic) = dshow_microphone(&devices)
             {
                 audio_inputs.push(vec!["-f".to_owned(), "dshow".to_owned(), "-i".to_owned(), format!("audio={mic}")]);
             }
@@ -673,16 +685,31 @@ fn ffmpeg_inputs(os: TargetOs, audio: AudioPlan, bounds: Option<(f64, f64, f64, 
         _ => {}
     }
 
-    // Mapas: dos audios se mezclan; en macOS el audio viaja dentro de la entrada 0.
+    ordenar_entradas(audio_inputs, video, audio_in_video)
+}
+
+/// Coloca las entradas de audio delante de la del vídeo y calcula los mapas:
+/// el índice del vídeo depende de cuántos audios haya.
+fn ordenar_entradas(
+    audio_inputs: Vec<Vec<String>>,
+    video: Vec<String>,
+    audio_in_video: bool,
+) -> FfmpegInputs {
+    let indice_video = audio_inputs.len();
     let mapping = match audio_inputs.len() {
         0 if audio_in_video => vec!["-map".to_owned(), "0:v".to_owned(), "-map".to_owned(), "0:a".to_owned()],
         0 => vec!["-map".to_owned(), "0:v".to_owned()],
-        1 => vec!["-map".to_owned(), "0:v".to_owned(), "-map".to_owned(), "1:a".to_owned()],
+        1 => vec![
+            "-map".to_owned(),
+            format!("{indice_video}:v"),
+            "-map".to_owned(),
+            "0:a".to_owned(),
+        ],
         _ => vec![
             "-filter_complex".to_owned(),
-            "[1:a][2:a]amix=inputs=2:normalize=0[aout]".to_owned(),
+            "[0:a][1:a]amix=inputs=2:normalize=0[aout]".to_owned(),
             "-map".to_owned(),
-            "0:v".to_owned(),
+            format!("{indice_video}:v"),
             "-map".to_owned(),
             "[aout]".to_owned(),
         ],
@@ -696,12 +723,19 @@ fn ffmpeg_inputs(os: TargetOs, audio: AudioPlan, bounds: Option<(f64, f64, f64, 
 }
 
 /// Args completos de ffmpeg: entradas + mapas + códecs + salida.
+///
+/// Las entradas de **audio van primero**: ffmpeg abre las entradas en orden y
+/// mientras abre una no lee las demás, así que el dispositivo de sonido (que
+/// tarda entre 1 y varios segundos en arrancar, sobre todo DirectShow en
+/// Windows) tiene que abrirse antes de empezar a capturar la pantalla. Con el
+/// vídeo primero, los primeros segundos se quedaban con un único fotograma
+/// congelado y el audio se desincronizaba ese mismo tiempo.
 fn ffmpeg_args(inputs: &FfmpegInputs, output: &Path) -> Vec<String> {
     let mut args = vec!["-hide_banner".to_owned(), "-loglevel".to_owned(), "warning".to_owned()];
-    args.extend(inputs.video.iter().cloned());
     for input in &inputs.audio {
         args.extend(input.iter().cloned());
     }
+    args.extend(inputs.video.iter().cloned());
     args.extend(inputs.mapping.iter().cloned());
     args.extend([
         "-c:v".to_owned(),
@@ -748,24 +782,105 @@ pub(crate) fn dshow_audio_devices() -> Vec<String> {
     parse_dshow_audio_devices(&String::from_utf8_lossy(&output.stderr))
 }
 
-/// Extrae los nombres citados de la sección de audio de `-list_devices`.
+/// Extrae los nombres de los dispositivos de **audio** de `-list_devices`.
+///
+/// ffmpeg moderno lista todos los dispositivos juntos, cada línea con el
+/// prefijo `[in#0 @ 0x…]` delante y el tipo entre paréntesis después:
+///
+/// ```text
+/// [in#0 @ 00000239bf2002c0] "WEB CAM" (video)
+/// [in#0 @ 00000239bf2002c0] "Microphone (Razer Barracuda X 2.4)" (audio)
+/// ```
+///
+/// Las versiones antiguas separaban secciones con una cabecera
+/// `DirectShow audio devices` y no marcaban el tipo; ahí manda la sección.
 fn parse_dshow_audio_devices(stderr: &str) -> Vec<String> {
     let mut in_audio_section = false;
-    let mut devices = Vec::new();
+    let mut devices: Vec<String> = Vec::new();
     for line in stderr.lines() {
-        if line.contains("DirectShow audio devices") {
+        let texto = sin_prefijo_ffmpeg(line).trim();
+        if texto.contains("DirectShow audio devices") {
             in_audio_section = true;
             continue;
         }
-        if in_audio_section {
-            let trimmed = line.trim();
-            if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
-                devices.push(trimmed[1..trimmed.len() - 1].to_owned());
-            }
+        let Some(resto) = texto.strip_prefix('"') else {
+            continue;
+        };
+        let Some((nombre, tipo)) = resto.split_once('"') else {
+            continue;
+        };
+        let tipo = tipo.trim();
+        let es_audio = match tipo {
+            "(audio)" => true,
+            // Cámaras y filtros que no capturan sonido (OBS Virtual Camera…).
+            "(video)" | "(none)" => false,
+            // Sin marca (ffmpeg antiguo): solo vale dentro de la sección de audio.
+            _ => in_audio_section && tipo.is_empty(),
+        };
+        if es_audio && !nombre.is_empty() && !devices.iter().any(|visto| visto == nombre) {
+            devices.push(nombre.to_owned());
         }
     }
     devices
 }
+
+/// Quita el prefijo que ffmpeg pone delante de cada línea: `[in#0 @ 0x…] `.
+fn sin_prefijo_ffmpeg(line: &str) -> &str {
+    let recortada = line.trim_start();
+    let Some(resto) = recortada.strip_prefix('[') else {
+        return recortada;
+    };
+    match resto.split_once("] ") {
+        Some((_prefijo, texto)) => texto,
+        None => recortada,
+    }
+}
+
+/// Marcadores (en minúsculas) de un dispositivo que devuelve la salida del
+/// PC: «Mezcla estéreo» del driver de sonido o un bucle virtual instalado.
+const MARCADORES_BUCLE: [&str; 7] = [
+    "virtual-audio-capturer",
+    "stereo mix",
+    "mezcla estéreo",
+    "mezcla stereo",
+    "what u hear",
+    "cable output",
+    "voicemeeter",
+];
+
+/// ¿Este dispositivo DirectShow reproduce el audio del sistema?
+pub(crate) fn es_bucle_de_audio_pc(nombre: &str) -> bool {
+    let minusculas = nombre.to_lowercase();
+    MARCADORES_BUCLE.iter().any(|marca| minusculas.contains(marca))
+}
+
+/// Dispositivo de bucle (audio del PC) entre los dispositivos DirectShow.
+pub(crate) fn dshow_loopback(devices: &[String]) -> Option<String> {
+    devices
+        .iter()
+        .find(|nombre| es_bucle_de_audio_pc(nombre))
+        .cloned()
+}
+
+/// Micrófono entre los dispositivos DirectShow: el primero que se anuncia como
+/// tal y, si ninguno lo hace, el primer dispositivo que no sea un bucle de la
+/// salida del PC.
+pub(crate) fn dshow_microphone(devices: &[String]) -> Option<String> {
+    let se_anuncia_como_micro = |nombre: &str| {
+        let minusculas = nombre.to_lowercase();
+        minusculas.contains("microphone") || minusculas.contains("micrófono")
+    };
+    devices
+        .iter()
+        .find(|nombre| se_anuncia_como_micro(nombre))
+        .or_else(|| devices.iter().find(|nombre| !es_bucle_de_audio_pc(nombre)))
+        .cloned()
+}
+
+/// Qué hacer cuando Windows no expone un bucle de la salida del PC.
+pub(crate) const AYUDA_BUCLE_WINDOWS: &str = "activa «Mezcla estéreo» en Sonido → Grabar (clic \
+     derecho → Mostrar dispositivos deshabilitados) o instala el filtro virtual-audio-capturer \
+     (screen-capture-recorder)";
 
 /// Descubre qué audio se puede grabar en este sistema y por qué, si falta algo.
 fn probe_audio() -> (AudioPlan, Option<String>) {
@@ -785,22 +900,11 @@ fn probe_audio() -> (AudioPlan, Option<String>) {
         }
         TargetOs::Windows => {
             let devices = dshow_audio_devices();
-            let loopback = devices
-                .iter()
-                .position(|device| device.eq_ignore_ascii_case("virtual-audio-capturer"));
-            let mic = devices
-                .iter()
-                .enumerate()
-                .find(|(index, _device)| Some(*index) != loopback);
-            match (mic, loopback) {
+            let bucle = dshow_loopback(&devices);
+            let mic = dshow_microphone(&devices);
+            match (mic, bucle) {
                 (Some(_), Some(_)) => (AudioPlan::SystemAndMic, None),
-                (Some(_), None) => (
-                    AudioPlan::Mic,
-                    Some(
-                        "sin el filtro virtual-audio-capturer no se graba el audio del sistema"
-                            .to_owned(),
-                    ),
-                ),
+                (Some(_), None) => (AudioPlan::Mic, Some(AYUDA_BUCLE_WINDOWS.to_owned())),
                 (None, Some(_)) => (AudioPlan::System, None),
                 (None, None) => (
                     AudioPlan::None,
@@ -826,17 +930,29 @@ fn run_line(program: &str, args: &[&str]) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// Busca `program` en PATH (o usa la variable de entorno `env_var` como ruta).
+/// Busca `program` junto al ejecutable (carpeta raíz y `bin/`, `tools/`, `lib/`),
+/// luego en PATH, y por último usa la variable de entorno `env_var` como ruta directa.
 /// En Windows prueba también la variante `.exe`.
 pub(crate) fn locate_binary(program: &str, env_var: &str) -> Option<PathBuf> {
+    // 1) Variable de entorno con ruta explícita.
     if let Some(path) = std::env::var_os(env_var) {
         let path = PathBuf::from(path);
         if path.is_file() {
             return Some(path);
         }
     }
-    let paths = std::env::var_os("PATH")?;
+    // 2) Junto al ejecutable: portable (zip desempaquetado).
     let con_exe = format!("{program}.exe");
+    for dir in directorios_junto_al_ejecutable() {
+        for nombre in [program, con_exe.as_str()] {
+            let candidato = dir.join(nombre);
+            if candidato.is_file() {
+                return Some(candidato);
+            }
+        }
+    }
+    // 3) PATH del sistema.
+    let paths = std::env::var_os("PATH")?;
     std::env::split_paths(&paths).find_map(|dir| {
         let directo = dir.join(program);
         if directo.is_file() {
@@ -845,6 +961,21 @@ pub(crate) fn locate_binary(program: &str, env_var: &str) -> Option<PathBuf> {
         let con_extension = dir.join(&con_exe);
         con_extension.is_file().then_some(con_extension)
     })
+}
+
+/// Carpetas donde buscar binarios externos cuando el programa se distribuye
+/// como paquete portable: el directorio del ejecutable y subcarpetas típicas.
+fn directorios_junto_al_ejecutable() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(carpeta) = exe.parent()
+    {
+        dirs.push(carpeta.to_path_buf());
+        for sub in ["bin", "tools", "lib"] {
+            dirs.push(carpeta.join(sub));
+        }
+    }
+    dirs
 }
 
 /// Primera línea de `program --version` (para anotar el backend en el JSON).
@@ -956,36 +1087,37 @@ impl ScreenRecorder {
             .min()
             .or(state.first_frame_offset_ms);
 
-        let mut partes: Vec<String> = Vec::new();
-        let status = if running.instancias.len() > 1 {
+        // `partes` solo lleva contenido en Linux (una parte por monitor).
+        let (partes, status) = if running.instancias.len() > 1 {
             // Multipantalla: componer las partes en un único MP4 de escritorio.
             #[cfg(target_os = "linux")]
             {
-                partes = running
+                let partes: Vec<String> = running
                     .instancias
                     .iter()
                     .map(|instancia| instancia.video_path.display().to_string())
                     .collect();
-                match componer_monitores(&running.instancias, &running.monitores, &running.salida) {
+                let status = match componer_monitores(&running.instancias, &running.monitores, &running.salida) {
                     Ok(()) if video_file_is_valid(&running.salida) => "guardado".to_owned(),
                     Ok(()) => format!(
                         "error: la composición no dejó MP4 ({})",
                         errores.first().map(String::as_str).unwrap_or("ffmpeg sin salida")
                     ),
                     Err(error) => format!("error: composición: {error}"),
-                }
+                };
+                (partes, status)
             }
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = &running.monitores;
-                "error: multipantalla solo en Wayland".to_owned()
+                (Vec::new(), "error: multipantalla solo en Wayland".to_owned())
             }
         } else if video_file_is_valid(&running.salida) {
-            "guardado".to_owned()
+            (Vec::new(), "guardado".to_owned())
         } else {
             let message = errores.first().cloned().unwrap_or_default();
             let tail = log_tail(&running.instancias[0].log_path).to_lowercase();
-            if message.contains("cancel") || tail.contains("cancel") {
+            let status = if message.contains("cancel") || tail.contains("cancel") {
                 "cancelado".to_owned()
             } else if !message.is_empty() {
                 format!("error: {message}")
@@ -993,7 +1125,8 @@ impl ScreenRecorder {
                 format!("error: {tail}")
             } else {
                 "cancelado".to_owned()
-            }
+            };
+            (Vec::new(), status)
         };
 
         state.finished = Some(VideoInfo {
@@ -1047,7 +1180,7 @@ impl ScreenRecorder {
         };
         // En Wayland el portal muestra un diálogo: hasta que llega el primer
         // fotograma, el usuario está decidiendo qué pantallas compartir.
-        if running.kind == BackendKind::Gsr && state.first_frame_offset_ms.is_none() {
+        if running.kind.is_gsr() && state.first_frame_offset_ms.is_none() {
             return if running.instancias.len() > 1 {
                 format!(
                     "Vídeo: esperando permiso (elige una pantalla en cada uno de los {} diálogos, de izquierda a derecha)",
@@ -1136,7 +1269,7 @@ fn stop_gsr(instancia: &mut Instancia) -> Result<(), String> {
 /// Ordena «stop» por el socket IPC de gpu-screen-recorder y espera la respuesta.
 #[cfg(target_os = "linux")]
 fn ipc_stop(socket_path: &Path) -> Result<(), String> {
-    use std::io::BufReader;
+    use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixStream;
 
     let mut stream = UnixStream::connect(socket_path)
@@ -1313,6 +1446,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn dos_fuentes_de_audio_se_mezclan_con_amix() {
         let inputs = ffmpeg_inputs(TargetOs::Linux, AudioPlan::SystemAndMic, None);
         assert_eq!(inputs.audio.len(), 2);
@@ -1330,6 +1464,52 @@ mod tests {
     }
 
     #[test]
+    fn las_entradas_de_audio_se_abren_antes_que_la_pantalla() {
+        // ffmpeg abre las entradas en orden y no lee mientras abre: si el vídeo
+        // va primero, el arranque del dispositivo de sonido congela los
+        // primeros segundos de imagen y desincroniza el audio.
+        let video = || {
+            vec![
+                "-f".to_owned(),
+                "gdigrab".to_owned(),
+                "-i".to_owned(),
+                "desktop".to_owned(),
+            ]
+        };
+        let audio = |nombre: &str| vec!["-f".to_owned(), "dshow".to_owned(), "-i".to_owned(), nombre.to_owned()];
+
+        let uno = ordenar_entradas(vec![audio("audio=Mic")], video(), false);
+        let args = ffmpeg_args(&uno, Path::new("/tmp/v.mp4"));
+        let pos_audio = args.iter().position(|arg| arg == "audio=Mic").unwrap();
+        let pos_video = args.iter().position(|arg| arg == "desktop").unwrap();
+        assert!(pos_audio < pos_video, "args: {args:?}");
+        assert_eq!(uno.mapping, strings(&["-map", "1:v", "-map", "0:a"]));
+
+        // Con dos audios se mezclan y el vídeo pasa a ser la entrada 2.
+        let dos = ordenar_entradas(
+            vec![audio("audio=Mic"), audio("audio=virtual-audio-capturer")],
+            video(),
+            false,
+        );
+        assert_eq!(
+            dos.mapping,
+            strings(&[
+                "-filter_complex",
+                "[0:a][1:a]amix=inputs=2:normalize=0[aout]",
+                "-map",
+                "2:v",
+                "-map",
+                "[aout]",
+            ])
+        );
+
+        // macOS: el audio viaja dentro de la única entrada (avfoundation).
+        let mac = ordenar_entradas(Vec::new(), video(), true);
+        assert_eq!(mac.mapping, strings(&["-map", "0:v", "-map", "0:a"]));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn gsr_recibe_portal_sesion_recordada_y_sello_de_tiempo() {
         let args = gsr_args(
             AudioPlan::SystemAndMic,
@@ -1350,6 +1530,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn composicion_coloca_cada_monitor_en_su_posicion() {
         use crate::diagnostics::Monitor;
         let monitores = vec![
@@ -1407,6 +1588,7 @@ mod tests {
 
     #[test]
     fn los_dispositivos_dshow_se_extraen_de_su_seccion() {
+        // Formato de ffmpeg antiguo: secciones y sin marca de tipo.
         let sample = "\
 DirectShow video devices (some may be both video and audio devices)\n\
 \"Integrated Camera\"\n\
@@ -1415,5 +1597,62 @@ DirectShow audio devices (some may be both video and audio devices)\n\
 \"virtual-audio-capturer\"\n";
         let devices = parse_dshow_audio_devices(sample);
         assert_eq!(devices, ["Microphone (Realtek Audio)", "virtual-audio-capturer"]);
+    }
+
+    #[test]
+    fn los_dispositivos_dshow_con_prefijo_y_tipo_se_filtran_por_audio() {
+        // Formato real de ffmpeg 7+ (así se ve en Windows 11 con ffmpeg 9.1).
+        let sample = "\
+[in#0 @ 00000239bf2002c0] \"WEB CAM\" (video)\r\n\
+[in#0 @ 00000239bf2002c0]   Alternative name \"@device_pnp_\\\\?\\usb#vid_1c3f&pid_2002\"\r\n\
+[in#0 @ 00000239bf2002c0] \"OBS Virtual Camera\" (none)\r\n\
+[in#0 @ 00000239bf2002c0] \"Microphone (Razer Barracuda X 2.4)\" (audio)\r\n\
+[in#0 @ 00000239bf2002c0] \"Mezcla estéreo (Realtek Audio)\" (audio)\r\n";
+        let devices = parse_dshow_audio_devices(sample);
+        assert_eq!(
+            devices,
+            ["Microphone (Razer Barracuda X 2.4)", "Mezcla estéreo (Realtek Audio)"]
+        );
+        assert_eq!(
+            dshow_microphone(&devices).as_deref(),
+            Some("Microphone (Razer Barracuda X 2.4)")
+        );
+        assert_eq!(
+            dshow_loopback(&devices).as_deref(),
+            Some("Mezcla estéreo (Realtek Audio)")
+        );
+    }
+
+    #[test]
+    fn el_bucle_del_pc_se_reconoce_por_su_nombre() {
+        for nombre in [
+            "virtual-audio-capturer",
+            "Stereo Mix (Realtek(R) Audio)",
+            "Mezcla estéreo (Realtek(R) Audio)",
+            "CABLE Output (VB-Audio Virtual Cable)",
+            "VoiceMeeter Output (VB-Audio VoiceMeeter VAIO)",
+        ] {
+            assert!(es_bucle_de_audio_pc(nombre), "debería ser bucle: {nombre}");
+        }
+        for nombre in [
+            "Microphone (Razer Barracuda X 2.4)",
+            "Micrófono (Realtek(R) Audio)",
+            "WEB CAM",
+        ] {
+            assert!(!es_bucle_de_audio_pc(nombre), "no es bucle: {nombre}");
+        }
+        // Sin micrófono anunciado, el primer dispositivo que no sea bucle vale.
+        let devices = [
+            "virtual-audio-capturer".to_owned(),
+            "Line In (Realtek Audio)".to_owned(),
+        ];
+        assert_eq!(
+            dshow_microphone(&devices).as_deref(),
+            Some("Line In (Realtek Audio)")
+        );
+        assert_eq!(
+            dshow_microphone(&["virtual-audio-capturer".to_owned()]),
+            None
+        );
     }
 }
