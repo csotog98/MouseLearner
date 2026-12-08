@@ -162,9 +162,47 @@ pub fn detect_monitor_layout() -> MonitorLayout {
     }
 }
 
-/// En plataformas distintas de Linux no se sondea el layout: el vídeo captura
-/// todo el escritorio de una vez y los gestos no conocen pantallas nombradas.
-#[cfg(not(target_os = "linux"))]
+/// En Windows se enumeran los monitores con `EnumDisplayMonitors`: gdigrab
+/// captura todo el escritorio virtual, así que sus rectángulos (que pueden ser
+/// negativos si hay pantallas a la izquierda o encima de la principal) son
+/// justo los que hacen falta para pasar de coordenadas del ratón a píxeles del
+/// vídeo y para acotar las posiciones.
+#[cfg(target_os = "windows")]
+pub fn detect_monitor_layout() -> MonitorLayout {
+    let mut geometrias = win_monitores::enumerar();
+    if geometrias.is_empty() {
+        return MonitorLayout::default();
+    }
+    geometrias = ordenar_geometrias(geometrias);
+    let monitors = geometrias
+        .iter()
+        .map(|monitor| {
+            format!(
+                "{}: {:.0}x{:.0} en ({:.0}, {:.0})",
+                monitor.nombre, monitor.ancho, monitor.alto, monitor.x, monitor.y
+            )
+        })
+        .collect();
+    let min_x = geometrias.iter().map(|m| m.x).fold(f64::INFINITY, f64::min);
+    let min_y = geometrias.iter().map(|m| m.y).fold(f64::INFINITY, f64::min);
+    let max_x = geometrias
+        .iter()
+        .map(|m| m.x + m.ancho)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let max_y = geometrias
+        .iter()
+        .map(|m| m.y + m.alto)
+        .fold(f64::NEG_INFINITY, f64::max);
+    MonitorLayout {
+        monitors,
+        geometrias,
+        bounds: Some((min_x, min_y, max_x, max_y)),
+    }
+}
+
+/// En macOS no se sondea el layout: el vídeo cubre la pantalla principal y sus
+/// coordenadas globales empiezan en (0, 0).
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub fn detect_monitor_layout() -> MonitorLayout {
     MonitorLayout::default()
 }
@@ -254,10 +292,106 @@ fn parse_kscreen(output: &str) -> Option<MonitorLayout> {
 
 /// De izquierda a derecha (y de arriba abajo a igual x): el orden fijo en el
 /// que se asignan los diálogos del portal y se compone el vídeo.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn ordenar_geometrias(mut monitores: Vec<Monitor>) -> Vec<Monitor> {
     monitores.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
     monitores
+}
+
+/// Enumeración de monitores con la API de Windows (`user32`), sin dependencias
+/// externas: se declaran solo las dos funciones que hacen falta.
+#[cfg(target_os = "windows")]
+mod win_monitores {
+    use super::Monitor;
+    use std::ffi::c_void;
+
+    /// `CCHDEVICENAME`: longitud máxima del nombre de un dispositivo.
+    const NOMBRE_MAX: usize = 32;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    /// `MONITORINFOEXW`: rectángulo del monitor, área de trabajo y nombre.
+    #[repr(C)]
+    struct MonitorInfoExW {
+        cb_size: u32,
+        rc_monitor: Rect,
+        rc_work: Rect,
+        flags: u32,
+        nombre: [u16; NOMBRE_MAX],
+    }
+
+    type Hmonitor = *mut c_void;
+    type Hdc = *mut c_void;
+    type Bool = i32;
+    type MonitorEnumProc =
+        Option<unsafe extern "system" fn(Hmonitor, Hdc, *mut Rect, isize) -> Bool>;
+
+    unsafe extern "system" {
+        fn EnumDisplayMonitors(
+            hdc: Hdc,
+            recorte: *const Rect,
+            callback: MonitorEnumProc,
+            datos: isize,
+        ) -> Bool;
+        fn GetMonitorInfoW(monitor: Hmonitor, info: *mut MonitorInfoExW) -> Bool;
+    }
+
+    unsafe extern "system" fn acumular(
+        monitor: Hmonitor,
+        _hdc: Hdc,
+        _recorte: *mut Rect,
+        datos: isize,
+    ) -> Bool {
+        // `datos` es el `Vec<Monitor>` que vive durante toda la enumeración.
+        let monitores = unsafe { &mut *(datos as *mut Vec<Monitor>) };
+        let mut info = MonitorInfoExW {
+            cb_size: std::mem::size_of::<MonitorInfoExW>() as u32,
+            rc_monitor: Rect::default(),
+            rc_work: Rect::default(),
+            flags: 0,
+            nombre: [0; NOMBRE_MAX],
+        };
+        if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+            return 1;
+        }
+        let fin = info
+            .nombre
+            .iter()
+            .position(|&caracter| caracter == 0)
+            .unwrap_or(NOMBRE_MAX);
+        let area = info.rc_monitor;
+        monitores.push(Monitor {
+            nombre: String::from_utf16_lossy(&info.nombre[..fin]),
+            x: f64::from(area.left),
+            y: f64::from(area.top),
+            ancho: f64::from(area.right - area.left),
+            alto: f64::from(area.bottom - area.top),
+        });
+        1
+    }
+
+    pub fn enumerar() -> Vec<Monitor> {
+        let mut monitores = Vec::new();
+        let enumerado = unsafe {
+            EnumDisplayMonitors(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                Some(acumular),
+                &mut monitores as *mut Vec<Monitor> as isize,
+            )
+        };
+        if enumerado == 0 {
+            return Vec::new();
+        }
+        monitores
+    }
 }
 
 /// «2560,0 2560x1440» → (2560.0, 0.0, 2560.0, 1440.0).

@@ -232,29 +232,22 @@ fn prepare() -> Setup {
 
 /// Líneas de entorno sobre los monitores detectados y el área de captura.
 fn detect_layout_lines() -> (Vec<String>, Option<(f64, f64, f64, f64)>) {
-    #[cfg(target_os = "linux")]
-    {
-        let layout = diagnostics::detect_monitor_layout();
-        let mut lines = Vec::new();
-        if layout.monitors.is_empty() {
-            lines.push("monitores: no se pudo detectar el layout".to_owned());
-        } else {
-            lines.push(format!("monitores: {}", layout.monitors.len()));
-            for monitor in &layout.monitors {
-                lines.push(format!("monitor: {monitor}"));
-            }
-            if let Some((min_x, min_y, max_x, max_y)) = layout.bounds {
-                lines.push(format!(
-                    "área_captura: de ({min_x}, {min_y}) a ({max_x}, {max_y})"
-                ));
-            }
+    let layout = diagnostics::detect_monitor_layout();
+    let mut lines = Vec::new();
+    if layout.monitors.is_empty() {
+        lines.push("monitores: layout no disponible en esta plataforma".to_owned());
+    } else {
+        lines.push(format!("monitores: {}", layout.monitors.len()));
+        for monitor in &layout.monitors {
+            lines.push(format!("monitor: {monitor}"));
         }
-        (lines, layout.bounds)
+        if let Some((min_x, min_y, max_x, max_y)) = layout.bounds {
+            lines.push(format!(
+                "área_captura: de ({min_x}, {min_y}) a ({max_x}, {max_y})"
+            ));
+        }
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        (Vec::new(), None)
-    }
+    (lines, layout.bounds)
 }
 
 fn run_cli(setup: Setup, sin_video: bool, sin_transcripcion: bool) {

@@ -52,6 +52,10 @@ pub struct Umbrales {
     /// Fracción del eje que debe recorrer un vaivén; crece con el tamaño del
     /// gesto para que el temblor de la mano no cuente como reversión.
     pub reversion_amplitud_relativa: f64,
+    /// Cuántas veces un vaivén tiene que medir el tramo del principio o del final
+    /// del trazo para no considerarlo parte del gesto: es el traslado hasta el
+    /// sitio donde se dibuja (o la salida después), no el gesto.
+    pub traslado_relativo: f64,
     /// Reversiones mínimas para reconocer un zigzag.
     pub reversiones_zigzag: u32,
     /// Cuántas veces debe superar un eje al otro para decidir la orientación.
@@ -90,6 +94,7 @@ impl Default for Umbrales {
             paso_muestreo_px: 8.0,
             reversion_amplitud_px: 12.0,
             reversion_amplitud_relativa: 0.10,
+            traslado_relativo: 2.0,
             reversiones_zigzag: 3,
             dominancia_eje: 1.5,
             zigzag_lado_minimo_px: 60.0,
@@ -209,8 +214,8 @@ pub struct Pantalla {
     pub alto: f64,
 }
 
-/// Pantallas del escritorio actual; vacío si la plataforma no las expone.
-#[cfg(target_os = "linux")]
+/// Pantallas del escritorio actual (Linux y Windows); vacío si la plataforma
+/// no expone el layout (macOS), en cuyo caso los recortes parten de (0, 0).
 pub fn pantallas_actuales() -> Vec<Pantalla> {
     crate::diagnostics::detect_monitor_layout()
         .geometrias
@@ -223,11 +228,6 @@ pub fn pantallas_actuales() -> Vec<Pantalla> {
             alto: monitor.alto,
         })
         .collect()
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn pantallas_actuales() -> Vec<Pantalla> {
-    Vec::new()
 }
 
 /// Punto del recorrido del puntero con su instante en la sesión.
@@ -498,10 +498,13 @@ fn union(a: &Region, b: &Region) -> Region {
 }
 
 /// ¿El conjunto de vueltas sigue siendo del tamaño de un gesto? Se mide contra
-/// la vuelta nueva: si la zona acumulada ocupa más de `EXTENSION_MAXIMA_REPETICIONES`
-/// veces su lado menor, el repaso se desplazó a otro sitio.
+/// el lado **mayor** de la vuelta nueva: si la zona acumulada ocupa más de
+/// `EXTENSION_MAXIMA_REPETICIONES` veces ese lado, el repaso se desplazó a otro
+/// sitio. Con el lado menor no servía: un círculo dibujado a mano sale más ancho
+/// que alto, así que el ancho acumulado superaba el tope en cuanto la mano
+/// derivaba unos píxeles por vuelta, y un repaso largo se partía en dos acciones.
 fn extension_razonable(acumulada: &Region, nueva: &Region) -> bool {
-    let lado = nueva.ancho.min(nueva.alto);
+    let lado = nueva.ancho.max(nueva.alto);
     if lado < 1.0 {
         return false;
     }
@@ -629,30 +632,95 @@ fn media_movil(serie: &[f64], ventana: usize) -> Vec<f64> {
         .collect()
 }
 
-/// Reversiones de dirección a lo largo de un eje, con amplitud mínima para no
-/// contar el temblor del pulso.
-fn contar_reversiones(serie: &[f64], amplitud: f64) -> u32 {
-    let mut reversiones = 0;
+/// Índices de los extremos en los que el trazo cambia de sentido a lo largo de
+/// un eje, con amplitud mínima para no contar el temblor del pulso.
+fn puntos_de_giro(serie: &[f64], amplitud: f64) -> Vec<usize> {
+    let mut giros = Vec::new();
     let mut direccion = 0.0f64;
     let mut extremo = serie.first().copied().unwrap_or(0.0);
-    for &valor in serie.iter().skip(1) {
+    let mut indice_extremo = 0;
+    for (indice, &valor) in serie.iter().enumerate().skip(1) {
         let delta = valor - extremo;
         if direccion == 0.0 {
             if delta.abs() >= amplitud {
                 direccion = delta.signum();
                 extremo = valor;
+                indice_extremo = indice;
             }
         } else if delta * direccion < 0.0 {
             if delta.abs() >= amplitud {
-                reversiones += 1;
+                giros.push(indice_extremo);
                 direccion = -direccion;
                 extremo = valor;
+                indice_extremo = indice;
             }
         } else {
             extremo = valor;
+            indice_extremo = indice;
         }
     }
-    reversiones
+    giros
+}
+
+/// Reversiones de dirección a lo largo de un eje, con amplitud mínima para no
+/// contar el temblor del pulso.
+fn contar_reversiones(serie: &[f64], amplitud: f64) -> u32 {
+    puntos_de_giro(serie, amplitud).len() as u32
+}
+
+/// Tramo `[desde, hasta)` del trazo que es el gesto, sin el traslado de llegada
+/// ni el de salida.
+///
+/// Un trazo no empieza donde se dibuja el vaivén: antes hay un movimiento largo
+/// hasta el sitio (y a veces otro al terminar). Ese traslado es mucho más largo
+/// que un vaivén del gesto, así que se descarta cuando supera
+/// `traslado_relativo` veces el vaivén mediano; si no, la región se estira hasta
+/// donde arrancó el viaje y la acción empieza en un sitio donde no hubo gesto.
+fn ventana_sin_traslados(remuestreado: &[Punto], umbrales: &Umbrales) -> (usize, usize) {
+    let completo = (0, remuestreado.len());
+    if remuestreado.len() < 8 {
+        return completo;
+    }
+    let xs: Vec<f64> = remuestreado.iter().map(|p| p.x).collect();
+    let ys: Vec<f64> = remuestreado.iter().map(|p| p.y).collect();
+    let ancho = xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+        - xs.iter().cloned().fold(f64::INFINITY, f64::min);
+    let alto = ys.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+        - ys.iter().cloned().fold(f64::INFINITY, f64::min);
+    // El eje que más vaivenea es el del gesto; en empate, el más largo.
+    let serie = media_movil(if ancho >= alto { &xs } else { &ys }, 3);
+    let largo = ancho.max(alto);
+    let amplitud = umbrales
+        .reversion_amplitud_px
+        .max(umbrales.reversion_amplitud_relativa * largo);
+    let giros = puntos_de_giro(&serie, amplitud);
+    if giros.len() < 2 {
+        return completo;
+    }
+    let mut amplitudes: Vec<f64> = giros
+        .windows(2)
+        .map(|par| (serie[par[1]] - serie[par[0]]).abs())
+        .collect();
+    amplitudes.sort_by(f64::total_cmp);
+    let mediana = amplitudes[amplitudes.len() / 2];
+    if mediana < 1.0 {
+        return completo;
+    }
+    let tope = umbrales.traslado_relativo * mediana;
+    let primer_giro = giros[0];
+    let ultimo_giro = giros[giros.len() - 1];
+    let mut ventana = (0, remuestreado.len());
+    if (serie[primer_giro] - serie[0]).abs() > tope {
+        ventana.0 = primer_giro;
+    }
+    if (serie[serie.len() - 1] - serie[ultimo_giro]).abs() > tope {
+        ventana.1 = ultimo_giro + 1;
+    }
+    // Un recorte que deje el tramo sin puntos suficientes no aporta nada.
+    if ventana.1 <= ventana.0 + 3 {
+        return completo;
+    }
+    ventana
 }
 
 /// Medidas por eje de la caja: tamaño y número de vaivenes a lo ancho y a lo
@@ -979,6 +1047,38 @@ fn clasificar_forma(puntos: &[Punto], umbrales: &Umbrales) -> Vec<Accion> {
             Orientacion::Vertical
         };
         let dominantes = rx.max(ry) / minimas;
+        // Un traslado largo hasta el sitio del gesto (o al salir de él) no es
+        // parte del vaivén: se recorta para que la región y los tiempos sean los
+        // del zigzag y no los del viaje.
+        let (desde, hasta) = ventana_sin_traslados(&remuestreado, umbrales);
+        let (inicio, fin, region, pistas) = if desde == 0 && hasta == remuestreado.len() {
+            (inicio, fin, region, pistas)
+        } else {
+            let tramo = &remuestreado[desde..hasta];
+            let (tramo_inicio, tramo_fin) = (tramo[0].t, tramo[tramo.len() - 1].t);
+            let crudos: Vec<Punto> = puntos
+                .iter()
+                .copied()
+                .filter(|punto| punto.t >= tramo_inicio && punto.t <= tramo_fin)
+                .collect();
+            let ejes_tramo = analizar_ejes(tramo, umbrales);
+            let (vueltas, consistencia) = giro(tramo);
+            (
+                tramo_inicio,
+                tramo_fin,
+                Caja::desde_puntos(tramo).expandida(MARGEN_REGION_PX),
+                Pistas {
+                    puntos: crudos.len(),
+                    duracion_ms: tramo_fin.saturating_sub(tramo_inicio),
+                    recorrido_px: round2(recorrido(&crudos)),
+                    reversiones_x: ejes_tramo.reversiones_x,
+                    reversiones_y: ejes_tramo.reversiones_y,
+                    vueltas: round2(vueltas),
+                    consistencia_giro: round2(consistencia),
+                    cierre_relativo: round2(cierre_relativo(tramo)),
+                },
+            )
+        };
         return vec![Accion {
             id: 0,
             tipo: TipoAccion::Zigzag,
@@ -1196,9 +1296,10 @@ fn sondear_video(sesion_json: &Path, offset_ms: u64) -> Option<Video> {
     })
 }
 
-/// Recorta del MP4 una miniatura por acción y la guarda en `acciones/<id>.png`.
-/// Los fallos se devuelven como avisos: una miniatura que no sale no debe
-/// estropear el guardado de la sesión.
+/// Recorta del MP4 una miniatura por acción y la guarda en `acciones/<id>.png`,
+/// todas en una sola pasada de `ffmpeg`: una decodificación del vídeo en lugar
+/// de un proceso por miniatura. Los fallos se devuelven como avisos: una
+/// miniatura que no sale no debe estropear el guardado de la sesión.
 fn recortar_acciones(
     sesion_json: &Path,
     acciones: &mut [Accion],
@@ -1243,23 +1344,58 @@ fn recortar_acciones(
         return vec![format!("no se pudo crear {}: {error}", carpeta.display())];
     }
     let mut avisos = Vec::new();
-    for accion in acciones.iter_mut() {
-        match recortar_una(&ffmpeg, &video, &carpeta, accion, origen, escala) {
-            Ok(ruta) => accion.recorte = Some(ruta),
+    let mut pendientes: Vec<(usize, Recorte)> = Vec::new();
+    for (indice, accion) in acciones.iter().enumerate() {
+        match preparar_recorte(&video, &carpeta, accion, origen, escala) {
+            Ok(recorte) => pendientes.push((indice, recorte)),
             Err(aviso) => avisos.push(format!("acción {}: {aviso}", accion.id)),
+        }
+    }
+    if pendientes.is_empty() {
+        return avisos;
+    }
+    let recortes: Vec<&Recorte> = pendientes.iter().map(|(_, recorte)| recorte).collect();
+    if let Some(aviso) = extraer_recortes(&ffmpeg, &video, &recortes) {
+        avisos.push(aviso);
+    }
+    for (indice, recorte) in pendientes {
+        // `ffmpeg` termina con éxito aunque una rama del filtro no llegue a
+        // producir fotograma (una acción posterior al final del vídeo, por
+        // ejemplo): lo que decide es que el PNG exista.
+        if std::fs::metadata(&recorte.destino).is_ok_and(|meta| meta.len() > 0) {
+            acciones[indice].recorte = Some(format!("{CARPETA_RECORTES}/{}", recorte.nombre));
+        } else {
+            std::fs::remove_file(&recorte.destino).ok();
+            avisos.push(format!(
+                "acción {}: ffmpeg no dejó imagen",
+                acciones[indice].id
+            ));
         }
     }
     avisos
 }
 
-fn recortar_una(
-    ffmpeg: &Path,
+/// Fotograma que hay que extraer del MP4 para una acción: instante, tamaño y
+/// esquina, ya en píxeles del vídeo.
+struct Recorte {
+    /// Instante del fotograma dentro del vídeo, en segundos.
+    segundos: f64,
+    ancho: u32,
+    alto: u32,
+    x: u32,
+    y: u32,
+    /// Nombre del PNG dentro de `acciones/`.
+    nombre: String,
+    destino: PathBuf,
+}
+
+fn preparar_recorte(
     video: &Video,
     carpeta: &Path,
     accion: &Accion,
     origen: (f64, f64),
     escala: (f64, f64),
-) -> Result<String, String> {
+) -> Result<Recorte, String> {
     let x = (accion.region.x - origen.0) * escala.0;
     let y = (accion.region.y - origen.1) * escala.1;
     let ancho = accion.region.ancho * escala.0;
@@ -1276,38 +1412,85 @@ fn recortar_una(
     if recorte_ancho < 2.0 || recorte_alto < 2.0 {
         return Err("la región cae fuera del vídeo".to_owned());
     }
-    let segundos = accion.inicio_ms.saturating_sub(video.offset_ms) as f64 / 1000.0;
     let nombre = format!("{}.png", accion.id);
-    let destino = carpeta.join(&nombre);
-    let filtro = format!(
-        "crop={}:{}:{:.0}:{:.0}",
-        recorte_ancho as i64, recorte_alto as i64, izquierda, arriba
-    );
-    let salida = std::process::Command::new(ffmpeg)
+    Ok(Recorte {
+        segundos: accion.inicio_ms.saturating_sub(video.offset_ms) as f64 / 1000.0,
+        ancho: recorte_ancho as u32,
+        alto: recorte_alto as u32,
+        x: izquierda as u32,
+        y: arriba as u32,
+        destino: carpeta.join(&nombre),
+        nombre,
+    })
+}
+
+/// Grafo de filtros del comando único: un `select` + `crop` por miniatura.
+fn filtro_recortes(recortes: &[&Recorte]) -> String {
+    let varias = recortes.len() > 1;
+    let mut partes: Vec<String> = Vec::new();
+    if varias {
+        // Cada rama necesita su propia copia del flujo de entrada.
+        let mut ramas = format!("[0:v]split={}", recortes.len());
+        for indice in 0..recortes.len() {
+            ramas.push_str(&format!("[s{indice}]"));
+        }
+        partes.push(ramas);
+    }
+    for (indice, recorte) in recortes.iter().enumerate() {
+        let entrada = if varias {
+            format!("[s{indice}]")
+        } else {
+            "[0:v]".to_owned()
+        };
+        partes.push(format!(
+            "{entrada}select='gte(t,{:.3})',crop={}:{}:{}:{}[o{indice}]",
+            recorte.segundos, recorte.ancho, recorte.alto, recorte.x, recorte.y
+        ));
+    }
+    partes.join(";")
+}
+
+/// Extrae todas las miniaturas en una sola pasada de `ffmpeg`: decodifica el
+/// MP4 una vez y deja un PNG por acción. Devuelve el aviso global si el proceso
+/// falló; los PNG que sí se crearon se comprueban después uno a uno.
+fn extraer_recortes(ffmpeg: &Path, video: &Video, recortes: &[&Recorte]) -> Option<String> {
+    if recortes.is_empty() {
+        return None;
+    }
+    let mut comando = std::process::Command::new(ffmpeg);
+    comando
         .args(["-hide_banner", "-loglevel", "error"])
-        .arg("-ss")
-        .arg(format!("{segundos:.3}"))
+        // Un solo hilo: sacar miniaturas no debe poner la máquina a tope.
+        .args(["-threads", "1"])
+        .args(["-an", "-sn"])
         .arg("-i")
         .arg(&video.ruta)
-        .args(["-frames:v", "1", "-vf"])
-        .arg(&filtro)
-        .arg("-y")
-        .arg(&destino)
-        .output()
-        .map_err(|error| format!("no se pudo lanzar ffmpeg: {error}"))?;
-    if !salida.status.success() || !destino.is_file() {
-        let detalle = String::from_utf8_lossy(&salida.stderr);
-        let cola = detalle
-            .lines()
-            .rev()
-            .find(|linea| !linea.trim().is_empty())
-            .unwrap_or("ffmpeg no dejó imagen")
-            .trim()
-            .to_owned();
-        std::fs::remove_file(&destino).ok();
-        return Err(cola);
+        .arg("-filter_complex")
+        .arg(filtro_recortes(recortes));
+    for (indice, recorte) in recortes.iter().enumerate() {
+        comando
+            .arg("-map")
+            .arg(format!("[o{indice}]"))
+            .args(["-frames:v", "1", "-fps_mode", "passthrough"])
+            .arg("-y")
+            .arg(&recorte.destino);
     }
-    Ok(format!("{CARPETA_RECORTES}/{nombre}"))
+    let salida = match comando.output() {
+        Ok(salida) => salida,
+        Err(error) => return Some(format!("no se pudo lanzar ffmpeg: {error}")),
+    };
+    if salida.status.success() {
+        return None;
+    }
+    let detalle = String::from_utf8_lossy(&salida.stderr);
+    let cola = detalle
+        .lines()
+        .rev()
+        .find(|linea| !linea.trim().is_empty())
+        .unwrap_or("ffmpeg no dejó imagen")
+        .trim()
+        .to_owned();
+    Some(format!("ffmpeg: {cola}"))
 }
 
 fn escribir_documento(
@@ -1689,6 +1872,24 @@ mod pruebas {
         };
         assert!(extension_razonable(&grande, &grande_solapado));
         assert!(!extension_razonable(&grande, &lejos_de_verdad));
+        // Caso real (sesión 8): 19 vueltas seguidas con una deriva de unos pocos
+        // píxeles por vuelta. La zona acumulada sale más ancha que alta y la
+        // vuelta siguiente también: el tope tiene que medirse con el lado mayor
+        // de la vuelta, o un repaso largo se parte en dos acciones.
+        let repaso_acumulado = Region {
+            x: -880.54,
+            y: 136.0,
+            ancho: 321.65,
+            alto: 191.29,
+        };
+        let vuelta_siguiente = Region {
+            x: -774.0,
+            y: 179.0,
+            ancho: 231.8,
+            alto: 109.8,
+        };
+        assert!(misma_zona(&repaso_acumulado, &vuelta_siguiente));
+        assert!(extension_razonable(&repaso_acumulado, &vuelta_siguiente));
     }
 
     /// Vaivén realista: cinco pasadas largas mientras la mano se desvía poco a
@@ -1766,6 +1967,49 @@ mod pruebas {
                 Some(Orientacion::Horizontal | Orientacion::Vertical)
             ),
             "acciones: {acciones:#?}"
+        );
+    }
+
+    /// Un traslado largo hasta el sitio del gesto no forma parte del vaivén: la
+    /// región y el inicio tienen que ser los del zigzag, no los del viaje.
+    #[test]
+    fn un_traslado_largo_antes_del_zigzag_no_estira_la_region() {
+        let mut eventos = Vec::new();
+        let mut t = 0;
+        // Traslado de 1200 px en línea recta, sin pausas: un solo trazo.
+        for paso in 0..=60 {
+            let x = 200.0 + 20.0 * f64::from(paso);
+            eventos.push(movimiento(t, x, 400.0));
+            t += 16;
+        }
+        let llegada = t;
+        // Vaivén de 300 px ya en el sitio.
+        for pasada in 0..4 {
+            let (desde, hasta) = if pasada % 2 == 0 {
+                (1400.0, 1700.0)
+            } else {
+                (1700.0, 1400.0)
+            };
+            for paso in 0..=10 {
+                let fraccion = f64::from(paso) / 10.0;
+                eventos.push(movimiento(t, desde + (hasta - desde) * fraccion, 430.0));
+                t += 16;
+            }
+        }
+        let acciones = analizar(&eventos);
+        assert_eq!(acciones.len(), 1, "acciones: {acciones:#?}");
+        assert_eq!(
+            acciones[0].tipo,
+            TipoAccion::Zigzag,
+            "acciones: {acciones:#?}"
+        );
+        assert!(
+            acciones[0].inicio_ms >= llegada,
+            "la acción empieza en el traslado: {acciones:#?}"
+        );
+        assert!(
+            acciones[0].region.ancho < 400.0,
+            "la región se estira hasta el traslado: {acciones:#?}"
         );
     }
 
